@@ -1,0 +1,362 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createJiti } from "jiti";
+import { RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "../extensions/retro-review.mjs";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const bin = process.env.PATH.split(delimiter).map((dir) => join(dir, "pi")).find(existsSync);
+let prefix = dirname(realpathSync(bin));
+while (!existsSync(join(prefix, "package.json")) || JSON.parse(readFileSync(join(prefix, "package.json"))).name !== "@earendil-works/pi-coding-agent") prefix = dirname(prefix);
+const { loadExtensions } = await import(pathToFileURL(join(prefix, "dist/core/extensions/loader.js")));
+const { SessionManager } = await import(pathToFileURL(join(prefix, "dist/index.js")));
+const originalList = SessionManager.list;
+const temp = realpathSync(mkdtempSync(join(tmpdir(), "retro-pipeline-")));
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = join(temp, "agent");
+
+const record = (id, parentId, role, content) => ({ type: "message", id, parentId, timestamp: new Date().toISOString(), message: { role, content } });
+function fixture(path, suffix, large = false) {
+	const entries = [{ type: "session", version: 3, id: "session-fixture", timestamp: "2025-01-01T00:00:00.000Z", cwd: temp }];
+	let parentId = null;
+	for (let i = 0; i < (large ? 36 : 3); i++) {
+		const entry = record(`${suffix}-${i}`, parentId, i % 2 ? "assistant" : "user", i === 0 ? `${suffix} request` : `${suffix} evidence ${"x".repeat(large ? 900 : 30)}`);
+		entry.timestamp = "2025-01-01T00:00:00.000Z";
+		entries.push(entry); parentId = entry.id;
+	}
+	writeFileSync(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+	assert.equal(readFileSync(path, "utf8").trim().split("\n").length, entries.length);
+}
+function evaluationFor(bundle, failed = false, largeFailure = false) {
+	const source = bundle.events.find((event) => event.ref) ?? bundle.events[0];
+	return {
+		schemaVersion: 1, sourceId: bundle.sourceId, sourceFingerprint: bundle.sourceFingerprint,
+		rubricVersion: RUBRIC_VERSION, rubricHash: RUBRIC_HASH, promptVersion: PROMPT_VERSION,
+		selectionVersion: bundle.selectionVersion, judge: bundle.judge,
+		dimensions: [
+			{ id: "efficiency", label: failed ? "poor" : "good", score: failed ? 0.4 : 1, reason: failed ? "A preventable repeated failure was observed." : "Direct work observed.", evidenceRefs: [source.ref] },
+			{ id: "instruction_compliance", label: "insufficient_evidence", score: null, reason: "Historical instructions unavailable.", evidenceRefs: [] },
+			{ id: "human_effort", label: "not_applicable", score: null, reason: "No correction opportunity.", evidenceRefs: [] },
+		], observations: failed ? (largeFailure ? Array.from({ length: 12 }, (_, index) => ({ id: `repeat-failure-${index}`, dimensionIds: ["efficiency"], summary: `A preventable failure was repeated. ${"x".repeat(1_950)}`, evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: "material" })) : [{ id: "repeat-failure", dimensionIds: ["efficiency"], summary: "A preventable failure was repeated.", evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: "material" }]) : [], limitations: ["Historical instruction context unavailable."],
+	};
+}
+
+async function scenario(name, opts = {}) {
+	const cwd = join(temp, name); mkdirSync(cwd, { recursive: true });
+	const primary = join(cwd, "session.jsonl"); fixture(primary, name, opts.expansion);
+	const alias = join(cwd, "alias.jsonl"); if (!existsSync(alias)) symlinkSync(primary, alias);
+	const selected = opts.relative ? "alias.jsonl" : opts.alias ? alias : primary;
+	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial ? [join(cwd, "second.jsonl")] : [])];
+	if (opts.partial) fixture(listed.at(-1), "second", false);
+	let listCalls = 0;
+	SessionManager.list = async () => { listCalls++; if (opts.metadataFailure) throw new Error("metadata unavailable"); return listed.map((path, i) => ({ path, id: `session-${i}`, cwd, name: opts.metadataNameMissing ? undefined : `Fixture ${i}`.repeat(100), firstMessage: `fixture ${i}`.repeat(100), messageCount: 5, modified: new Date(2025, 0, 1) })); };
+	const loaded = await loadExtensions([join(root, "extensions/retro.ts")], root);
+	assert.deepEqual(loaded.errors, []);
+	const extension = loaded.extensions[0];
+	const command = extension.commands.get("retro");
+	const calls = [], notices = [], messages = [], statuses = [];
+	let actionSelections = 0;
+	let releaseModel;
+	let authAvailable = !opts.missingAuth;
+	const modelGate = new Promise((resolve) => { releaseModel = resolve; });
+	const dialogChoice = opts.cancel ? Promise.resolve(undefined) : opts.dialogError ? Promise.reject(new Error("dialog unavailable")) : undefined;
+	const liveBranch = opts.liveExpansion
+		? [...readFileSync(primary, "utf8").trim().split("\n").map((line) => JSON.parse(line)), record("live-leaf", `${name}-35`, "assistant", [{ type: "text", text: "LIVE-ONLY outcome" }])]
+		: [
+			{ type: "session", id: "session-fixture", cwd, timestamp: new Date().toISOString() },
+			record("live-root", null, "user", "LIVE-ONLY request"),
+			record("live-leaf", "live-root", "assistant", [{ type: "text", text: "LIVE-ONLY outcome" }]),
+		];
+	const ctx = {
+		cwd, mode: opts.mode ?? "tui", hasUI: true, isIdle: () => true, abort() {}, waitForIdle: async () => {},
+		model: { provider: "test-provider", id: "test-model", maxTokens: 8000, contextWindow: opts.smallContext ? 100 : opts.largeFailure ? 64_000 : 32_000 },
+		modelRegistry: {
+			hasConfiguredAuth: () => authAvailable,
+			streamSimple: (_model, context, options) => {
+				calls.push({ context, options });
+				const prompt = context.messages[0].content;
+				if (prompt.includes("Input JSON follows:")) {
+					if (opts.failSynthesis) throw new Error("synthetic synthesis failure");
+					const evidenceJSON = prompt.split("Input JSON follows:").at(-1).trim();
+					assert.ok(evidenceJSON.length <= 24_000, "complete serialized candidate evidence stays bounded");
+					const supplied = JSON.parse(evidenceJSON);
+					if (opts.holdSynthesis || opts.cancelSynthesis || opts.shutdownSynthesis) return { async *[Symbol.asyncIterator]() { await modelGate; }, result: async () => ({ role: "assistant", content: [{ type: "text", text: JSON.stringify({ schemaVersion: 2, candidates: [] }) }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: {}, stopReason: "stop", timestamp: Date.now() }) };
+					const observations = supplied.observations;
+					const isPlan = opts.action === "tool-plan";
+					const candidate = { id: "missed-trigger", title: "Respond to the trigger", severity: 1, category: isPlan ? "tools" : "navigation", implementation: isPlan ? "tool-plan" : "rule", evidence: "A repeated failure was observed.", why: "The trigger may not be recognized.", change: "Respond when the trigger occurs.", observationRefs: observations.map((item) => ({ sourceId: item.sourceId, evaluationId: item.evaluationId, observationId: item.observation.id })), evidenceRefs: [...new Set(observations.flatMap((item) => item.observation.evidenceRefs))], rootCause: observations[0].observation.rootCause, hypothesis: "The trigger may be unclear.", targetBehavior: "Respond when the trigger occurs." };
+					const synthPayload = opts.legacySynthesis ? { candidates: [candidate] } : opts.malformedSynthesis ? { schemaVersion: 2, candidates: [{ ...candidate, observationRefs: [{ sourceId: "foreign", evaluationId: "foreign", observationId: "x" }] }] } : { schemaVersion: 2, candidates: [candidate] };
+					const response = { role: "assistant", content: [{ type: "text", text: JSON.stringify(synthPayload) }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 40, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() };
+					return { async *[Symbol.asyncIterator]() {}, result: async () => response };
+				}
+				const json = prompt.match(/<untrusted-session-evidence>\n([\s\S]*)\n<\/untrusted-session-evidence>/)?.[1];
+				const bundle = JSON.parse(json);
+				const sourceId = bundle.sourceId;
+				const regex = (key) => prompt.match(new RegExp(`\\"${key}\\": \\"([^\\"]+)\\"`))?.[1];
+				const judgment = { ...evaluationFor({ ...bundle, sourceFingerprint: regex("sourceFingerprint"), judge: { provider: "test-provider", model: "test-model" } }, opts.failed, opts.largeFailure), sourceId, sourceFingerprint: regex("sourceFingerprint"), judge: { provider: "test-provider", model: "test-model" } };
+				if (opts.foreignCitation) judgment.dimensions[0].evidenceRefs = ["ev_foreign"];
+				if (opts.wrongIdentity) judgment.sourceId = "src_foreign";
+				let result;
+				if (opts.invalid) result = "not json";
+				else if ((opts.expand || opts.repeatExpand) && calls.length === 1) { assert.ok(bundle.availableRefs.length, "large source should offer bounded expansion refs"); result = JSON.stringify({ kind: "needs_evidence", refs: [bundle.availableRefs[0].ref] }); }
+				else if (opts.repeatExpand && calls.length === 2) result = JSON.stringify({ kind: "needs_evidence", refs: [bundle.availableRefs[0].ref] });
+				else {
+					if (opts.expand && calls.length === 2) {
+						const initial = JSON.parse(calls[0].context.messages[0].content.match(/<untrusted-session-evidence>\n([\s\S]*)\n<\/untrusted-session-evidence>/)[1]);
+						const initialRefs = new Set(initial.events.map((event) => event.ref));
+						const newlySupplied = bundle.events.find((event) => !initialRefs.has(event.ref));
+						assert.ok(newlySupplied, "expanded response must receive a newly supplied evidence ref");
+						judgment.dimensions[0].evidenceRefs = [newlySupplied.ref];
+						opts.expandedRef = newlySupplied.ref;
+					}
+					result = JSON.stringify(judgment);
+				}
+				if (opts.failSecond && calls.length === 2) throw new Error("simulated provider failure");
+				const response = { role: "assistant", content: [{ type: "text", text: result }], provider: opts.aliasJudge ? "test-provider" : "test-provider", model: opts.aliasJudge ? "alias-model" : "test-model", responseModel: opts.aliasJudge ? "alias-model" : "test-model", usage: { input: 120, output: 24, cacheRead: 0, cacheWrite: 0, totalTokens: 144, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() };
+				const finishResponse = async () => {
+					if (opts.mutateSource && calls.length === 1) writeFileSync(primary, readFileSync(primary, "utf8").replace(`${name} evidence`, `${name} tampered`));
+					return response;
+				};
+				if (opts.holdRequest || opts.timeout) return { async *[Symbol.asyncIterator]() { await modelGate; }, result: finishResponse };
+				return { async *[Symbol.asyncIterator]() {}, result: finishResponse };
+			},
+		},
+		sessionManager: {
+			getBranch: () => liveBranch, getLeafId: () => "live-leaf", getSessionFile: () => opts.missingCurrentFile ? join(cwd, "allocated-not-yet-created.jsonl") : opts.expansion && !opts.liveExpansion ? undefined : primary,
+			getSessionId: () => "session-fixture", getCwd: () => cwd, getSessionName: () => "Live session",
+		},
+		ui: {
+			notify: (text, level) => notices.push({ text, level }), setStatus: (_key, value) => statuses.push(value), setEditorText() {},
+			select: (title, choices, uiOptions) => {
+				if (title === "What should /retro review?") return Promise.resolve(choices[0]);
+				if (title === "Select a session (/resume list for this repo)") return Promise.resolve(choices[0]);
+				if (dialogChoice) return dialogChoice;
+				return new Promise((resolve) => {
+					if (title === "Retro scoring in progress" && opts.midCancel) setTimeout(() => resolve("Cancel scoring"), 0);
+					if (title === "Retro candidate synthesis in progress" && opts.cancelSynthesis) setTimeout(() => resolve("Cancel scoring"), 0);
+					if (title.startsWith("Choose action:") && (opts.action === "inspect-skip" || opts.action === "inspect-cancel")) return resolve(actionSelections++ === 0 ? "Inspect cited evidence" : "Skip");
+					if (title.startsWith("Choose action:") && opts.action === "cancel-action") return resolve(undefined);
+					if (title.startsWith("Choose action:") && opts.action) return resolve(opts.action === "tool-plan" ? "Create tool plan" : opts.action);
+					if (title.startsWith("Choose action:")) return resolve("Skip");
+					if (title === "Scope for Respond to the trigger") return resolve(opts.scope ?? "Repo");
+					if (title.startsWith("Cited bounded evidence:")) { opts.inspected = choices; return resolve(opts.action === "inspect-cancel" ? undefined : choices[0]); }
+					uiOptions.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+				});
+			},
+			confirm: async (_title, _message) => { opts.globalConfirmCalled = true; return opts.globalApproved === true; },
+		},
+	};
+	const runtime = loaded.runtime;
+	runtime.sendMessage = (message) => messages.push(message);
+	runtime.sendUserMessage = async (prompt) => {
+		opts.implementationPrompt = prompt;
+		if (opts.action === "Rule") {
+			const handlers = extension.handlers.get("tool_call") ?? [];
+			const blocked = await handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ type: "tool_call", toolCallId: "foreign-write", toolName: "write", input: { path: join(cwd, "unapproved.md"), content: "not allowed" } }, ctx), Promise.resolve(undefined));
+			assert.equal(blocked?.block, true, "rule/skill implementation is restricted to its approved destination");
+		}
+		if (opts.action === "tool-plan") {
+			const approvedPath = prompt.match(/Path: ([^\n]+)/)?.[1];
+			assert.ok(approvedPath, "implementation prompt names its fixed destination");
+			const handlers = extension.handlers.get("tool_call") ?? [];
+			const bashResult = await handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ type: "tool_call", toolCallId: "bash", toolName: "bash", input: { command: "echo unauthorized" } }, ctx), Promise.resolve(undefined));
+			assert.equal(bashResult?.block, true, "plan approval blocks executable tools");
+			const writeEvent = { type: "tool_call", toolCallId: "plan-write", toolName: "write", input: { path: approvedPath, content: "Synthetic plan only." } };
+			const writeResult = await handlers.reduce(async (prior, handler) => (await prior) ?? await handler(writeEvent, ctx), Promise.resolve(undefined));
+			assert.equal(writeResult, undefined, "plan approval permits only its fixed destination");
+			const foreignWrite = await handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ ...writeEvent, input: { path: join(cwd, "unapproved.md"), content: "not allowed" } }, ctx), Promise.resolve(undefined));
+			assert.equal(foreignWrite?.block, true, "plan approval blocks writes outside its fixed destination");
+			mkdirSync(dirname(approvedPath), { recursive: true }); writeFileSync(approvedPath, "Synthetic plan only.");
+			for (const handler of extension.handlers.get("tool_result") ?? []) await handler({ type: "tool_result", toolCallId: "plan-write", toolName: "write", input: { path: approvedPath }, content: [], isError: false }, ctx);
+		}
+		for (const handler of extension.handlers.get("agent_start") ?? []) await handler({ type: "agent_start" }, ctx);
+		for (const handler of extension.handlers.get("agent_before_settle") ?? []) await handler({ type: "agent_before_settle", outcome: "completed" }, ctx);
+		for (const handler of extension.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled", aborted: false }, ctx);
+	};
+	const savedRoot = process.env.PI_CODING_AGENT_DIR;
+	const scenarioAgentDir = join(temp, `${name}-agent`);
+	if (opts.saveFailure) symlinkSync(cwd, scenarioAgentDir);
+	process.env.PI_CODING_AGENT_DIR = scenarioAgentDir;
+	const lifecycle = (event) => extension.handlers.get(event) ?? [];
+	let commandPromise;
+	const originalSetTimeout = globalThis.setTimeout;
+	if (opts.timeout) globalThis.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, ms === 120_000 ? 1 : ms, ...args);
+	try {
+		commandPromise = command.handler(opts.partial || opts.deduplicate ? "" : selected, ctx);
+		if (opts.replaceDuringRequest || opts.forkDuringRequest || opts.shutdownDuringRequest || opts.shutdownSynthesis) {
+			const expectedCalls = opts.shutdownSynthesis ? 2 : 1;
+			for (let i = 0; i < 100 && calls.length < expectedCalls; i++) await new Promise((resolve) => originalSetTimeout(resolve, 2));
+			assert.equal(calls.length, expectedCalls, "targeted request should be active before lifecycle fixture runs");
+			if (opts.replaceDuringRequest || opts.forkDuringRequest) {
+				const event = opts.forkDuringRequest ? "session_before_fork" : "session_before_switch";
+				const payload = opts.forkDuringRequest ? { type: event, entryId: "entry", position: "at" } : { type: event, reason: "resume" };
+				const result = await lifecycle(event)[0](payload, ctx);
+				assert.equal(result?.cancel, true, "session replacement/fork must be vetoed while Retro is pending");
+				releaseModel();
+			} else {
+				for (const handler of lifecycle("session_shutdown")) handler({ type: "session_shutdown", reason: "quit" }, ctx);
+			}
+		}
+		await commandPromise;
+		if (opts.retryAfterFailure) {
+			authAvailable = true;
+			await command.handler(opts.partial || opts.deduplicate ? "" : selected, ctx);
+		}
+	} finally { globalThis.setTimeout = originalSetTimeout; process.env.PI_CODING_AGENT_DIR = savedRoot; }
+	return { cwd, primary, calls, notices, messages, statuses, extension, runtime, ctx, liveBranch, listedCount: listCalls, lifecycle, releaseModel, expandedRef: opts.expandedRef, agentDirectory: scenarioAgentDir, sessionId: ctx.sessionManager.getSessionId(), opts };
+}
+
+try {
+	// Canonical alias identifies the live file; the live branch, not its divergent persisted branch, is scored.
+	const live = await scenario("live-alias", { alias: true, relative: true });
+	assert.equal(live.calls.length, 1);
+	assert.ok(live.calls[0].context.messages[0].content.includes("LIVE-ONLY"));
+	assert.ok(!live.calls[0].context.messages[0].content.includes("live-alias evidence"));
+	assert.ok(live.calls[0].options.signal instanceof AbortSignal);
+	assert.ok(live.messages[0].content.includes("Score-only report"));
+	assert.ok(live.messages[0].content.includes("Historical instruction context unavailable"));
+	assert.ok(live.statuses.at(-1) === undefined);
+
+	// Escape/dialog failure, active-request cancellation, shutdown and replacement all clean up safely.
+	for (const opts of [{ cancel: true }, { dialogError: true }]) {
+		const stopped = await scenario(`cancel-${Object.keys(opts)[0]}`, opts);
+		assert.equal(stopped.calls.length, 0);
+		assert.ok(stopped.statuses.includes(undefined));
+	}
+	const midCancelled = await scenario("mid-cancel", { holdRequest: true, midCancel: true });
+	assert.equal(midCancelled.calls.length, 1);
+	assert.equal(midCancelled.messages.length, 1);
+	assert.ok(midCancelled.messages[0].content.includes("Score-only report (cancelled)"));
+	assert.ok(midCancelled.messages[0].content.includes("No sessions scored"));
+	const shuttingDown = await scenario("shutdown-request", { holdRequest: true, shutdownDuringRequest: true });
+	assert.equal(shuttingDown.messages.length, 0, "shutdown must not post a result into a closing session");
+	assert.ok(shuttingDown.statuses.includes(undefined));
+	const replacement = await scenario("replacement-request", { holdRequest: true, replaceDuringRequest: true });
+	assert.equal(replacement.messages.length, 1);
+	assert.equal(replacement.ctx.sessionManager.getSessionId(), replacement.sessionId, "replacement was vetoed; result remains in its captured session");
+	const forkGuard = await scenario("fork-guard", { holdRequest: true, forkDuringRequest: true });
+	assert.equal(forkGuard.messages.length, 1);
+
+	// A permitted expansion is transmitted, persisted and reused with the citation-bearing excerpts intact.
+	const expanded = await scenario("expanded", { expansion: true, expand: true });
+	assert.equal(expanded.calls.length, 2);
+	const liveExpanded = await scenario("live-expanded", { expansion: true, liveExpansion: true, expand: true });
+	assert.equal(liveExpanded.calls.length, 2);
+	assert.ok(liveExpanded.calls[0].context.messages[0].content.includes("LIVE-ONLY outcome"));
+	const reports = await import("../extensions/retro-store.mjs");
+	const firstRun = reports.listRunReports(expanded.cwd, { agentDirectory: join(temp, "expanded-agent") }).reports[0];
+	assert.ok(firstRun);
+	const evaluation = firstRun.evaluations[0];
+	assert.ok(evaluation.dimensions[0].evidenceRefs[0]);
+	const second = await scenario("expanded", { expansion: true });
+	assert.equal(second.calls.length, 0, "exact compatible cached score should be reused");
+	const secondReport = reports.listRunReports(second.cwd, { agentDirectory: join(temp, "expanded-agent") }).reports.find((report) => report.runId !== firstRun.runId);
+	assert.ok(secondReport);
+	assert.equal(evaluation.dimensions[0].evidenceRefs[0], expanded.expandedRef, "final judgment must cite the newly supplied ref");
+	assert.ok(firstRun.sources[0].excerpts.some((excerpt) => excerpt.ref === expanded.expandedRef));
+	assert.ok(secondReport.sources[0].excerpts.some((excerpt) => excerpt.ref === expanded.expandedRef));
+	assert.deepEqual(secondReport.reuseProvenance, [{ sourceId: evaluation.sourceId, runId: firstRun.runId, originalSourceId: firstRun.sources[0].sourceId }]);
+
+	// Invalid JSON, foreign citations, wrong identities and repeated expansion fail safely.
+	for (const opts of [{ invalid: true }, { foreignCitation: true }, { wrongIdentity: true }, { expansion: true, repeatExpand: true }]) {
+		const bad = await scenario(`invalid-${Object.keys(opts).at(-1)}`, opts);
+		assert.ok(bad.messages[0].content.includes("session errors"));
+	}
+	// Partial batches remain explicit; failures are not rubric failures.
+	const partial = await scenario("partial-batch", { partial: true, failSecond: true });
+	assert.ok(partial.messages[0].content.includes("1 scored"));
+	assert.ok(partial.messages[0].content.includes("1 session errors"));
+
+	// Missing/allocated current-file and stale optional metadata do not block valid external sources.
+	for (const opts of [{ missingCurrentFile: true }, { metadataFailure: true }, { metadataNameMissing: true }]) {
+		const external = await scenario(`external-${Object.keys(opts)[0]}`, opts);
+		assert.equal(external.calls.length, 1);
+		assert.ok(!external.calls[0].context.messages[0].content.includes("fixture 0fixture 0"), "display metadata must not enter inference context");
+		if (opts.metadataNameMissing) {
+			const stored = reports.listRunReports(external.cwd, { agentDirectory: external.agentDirectory }).reports[0];
+			assert.ok(stored.sources[0].name.length <= 80, "first-message fallback is bounded before storage");
+		}
+	}
+	const deduplicated = await scenario("deduplicated", { deduplicate: true });
+	assert.equal(deduplicated.calls.length, 1, "canonical aliases must not be scored twice");
+	assert.equal(deduplicated.listedCount, 1, "session metadata is listed once");
+	const noAuth = await scenario("auth-retry", { missingAuth: true, retryAfterFailure: true });
+	assert.equal(noAuth.calls.length, 1);
+	assert.ok(noAuth.messages[0].content.includes("session errors"));
+	assert.equal(noAuth.messages.length, 2, "same extension instance can be invoked again after missing auth");
+	assert.ok(noAuth.messages[1].content.includes("1 scored"));
+	const timeout = await scenario("timeout", { timeout: true });
+	assert.ok(timeout.messages[0].content.includes("session errors"));
+	const changedSource = await scenario("changed-source", { expansion: true, expand: true, mutateSource: true });
+	assert.equal(changedSource.calls.length, 1);
+	assert.ok(changedSource.messages[0].content.includes("session errors"));
+	const changedReport = reports.listRunReports(changedSource.cwd, { agentDirectory: changedSource.agentDirectory }).reports[0];
+	assert.equal(changedReport.evaluations.length, 0, "source mutation still rejects the judgment");
+	assert.equal(changedReport.usage.requests.length, 1, "response metadata is retained before source verification fails");
+	assert.deepEqual(changedReport.usage.requests[0].requested, { provider: "test-provider", model: "test-model", responseModel: null });
+	assert.equal(changedReport.usage.requests[0].reported.responseModel, "test-model");
+	assert.equal(changedReport.usage.requests[0].usage.value.input, 120);
+	const tooSmall = await scenario("small-context", { smallContext: true });
+	assert.equal(tooSmall.calls.length, 0, "unknown fit must fail closed before provider transmission");
+	const saveFailure = await scenario("save-failure", { saveFailure: true });
+	assert.equal(saveFailure.messages.length, 0);
+	assert.ok(saveFailure.notices.some((item) => item.text.includes("could not be saved")));
+	const aliasJudge = await scenario("judge-alias", { aliasJudge: true });
+	assert.equal(aliasJudge.calls.length, 1);
+	const aliasJudgeAgain = await scenario("judge-alias");
+	assert.equal(aliasJudgeAgain.calls.length, 1, "historical model alias cannot establish current effective judge");
+
+	// Failed-observation synthesis is bounded, cancellable, provenance-checked, and presented with scores.
+	const synthesized = await scenario("synthesis-inspection", { failed: true, action: "inspect-skip" });
+	assert.equal(synthesized.calls.length, 2, "failed observations trigger one synthesis request");
+	assert.ok(synthesized.messages[0].content.includes("Score-only report") && synthesized.messages[0].content.includes("Retro findings"), "successful findings retain per-session scores and limitations");
+	assert.ok(synthesized.messages[0].content.includes("\n\nRetro findings") && !synthesized.messages[0].content.includes("\\n\\nRetro findings"), "display uses actual line breaks");
+	assert.ok(synthesized.opts.inspected.some((item) => item.includes("Observed") || item.includes("repeat-failure") || item.includes("ev_")), "inspection shows bounded cited excerpt locators");
+	const synthesizedReport = reports.listRunReports(synthesized.cwd, { agentDirectory: synthesized.agentDirectory }).reports[0];
+	assert.equal(synthesizedReport.candidates[0].recurrence.distinctSessions, 1);
+	assert.deepEqual(synthesizedReport.decisions, [{ candidateId: "missed-trigger", decision: "skipped" }]);
+	const canceledAction = await scenario("cancel-action", { failed: true, action: "cancel-action" });
+	assert.deepEqual(reports.listRunReports(canceledAction.cwd, { agentDirectory: canceledAction.agentDirectory }).reports[0].decisions, [{ candidateId: "missed-trigger", decision: "cancelled" }]);
+	const canceledInspection = await scenario("cancel-inspection", { failed: true, action: "inspect-cancel" });
+	assert.deepEqual(reports.listRunReports(canceledInspection.cwd, { agentDirectory: canceledInspection.agentDirectory }).reports[0].decisions, [{ candidateId: "missed-trigger", decision: "cancelled" }]);
+	const canceledSynthesis = await scenario("cancel-synthesis", { failed: true, cancelSynthesis: true, mode: "rpc" });
+	assert.equal(canceledSynthesis.calls.length, 2);
+	const canceledReport = reports.listRunReports(canceledSynthesis.cwd, { agentDirectory: canceledSynthesis.agentDirectory }).reports[0];
+	assert.equal(canceledReport.status, "cancelled");
+	assert.equal(canceledReport.candidates.length, 0);
+	const shutdownSynthesis = await scenario("shutdown-synthesis", { failed: true, shutdownSynthesis: true });
+	assert.equal(shutdownSynthesis.calls.length, 2);
+	assert.equal(shutdownSynthesis.messages.length, 0, "shutdown during synthesis posts no result to a closing session");
+	const malformedSynthesis = await scenario("malformed-synthesis", { failed: true, malformedSynthesis: true });
+	assert.equal(reports.listRunReports(malformedSynthesis.cwd, { agentDirectory: malformedSynthesis.agentDirectory }).reports[0].candidates.length, 0);
+	const legacySynthesis = await scenario("legacy-synthesis", { failed: true, legacySynthesis: true, action: "tool-plan" });
+	assert.equal(reports.listRunReports(legacySynthesis.cwd, { agentDirectory: legacySynthesis.agentDirectory }).reports[0].candidates.length, 0);
+	assert.equal(legacySynthesis.opts.implementationPrompt, undefined, "legacy display candidates are never executable");
+	const omittedSynthesis = await scenario("omitted-synthesis-fails", { failed: true, largeFailure: true, failSynthesis: true });
+	const omittedWarnings = reports.listRunReports(omittedSynthesis.cwd, { agentDirectory: omittedSynthesis.agentDirectory }).reports[0].warnings;
+	assert.ok(omittedWarnings.some((warning) => warning.includes("omitted from candidate synthesis")) && omittedWarnings.some((warning) => warning.includes("Candidate synthesis unavailable")), "deterministic omissions remain disclosed when synthesis fails");
+	const acceptedPlan = await scenario("accepted-plan", { failed: true, action: "tool-plan" });
+	assert.match(acceptedPlan.opts.implementationPrompt, /Plan accepted retro tools/);
+	assert.deepEqual(reports.listRunReports(acceptedPlan.cwd, { agentDirectory: acceptedPlan.agentDirectory }).reports[0].decisions, [{ candidateId: "missed-trigger", decision: "accepted" }]);
+	assert.ok(existsSync(join(acceptedPlan.cwd, "docs/retro-history.md")), "accepted plan records existing history");
+	const deniedGlobal = await scenario("denied-global", { failed: true, action: "Rule", scope: "Global (may overwrite existing global files)" });
+	assert.equal(deniedGlobal.opts.globalConfirmCalled, true);
+	assert.equal(deniedGlobal.opts.implementationPrompt, undefined, "global change requires separate explicit approval");
+	const approvedGlobal = await scenario("approved-global", { failed: true, action: "Rule", scope: "Global (may overwrite existing global files)", globalApproved: true });
+	assert.ok(approvedGlobal.opts.implementationPrompt?.includes(approvedGlobal.agentDirectory), "approved global action targets global scope");
+	const failedSave = await scenario("synthesis-save-failure", { failed: true, action: "tool-plan", saveFailure: true });
+	assert.equal(failedSave.opts.implementationPrompt, undefined, "failed report save prevents implementation");
+	assert.ok(failedSave.notices.some((item) => item.text.includes("could not be saved")));
+
+	// Non-interactive modes fail closed before the model sees evidence.
+	const unsupported = await scenario("unsupported-mode", { mode: "print" });
+	assert.equal(unsupported.calls.length, 0);
+	assert.ok(unsupported.notices.some((item) => item.text.includes("no session data was sent")));
+} finally {
+	SessionManager.list = originalList;
+	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+	rmSync(temp, { recursive: true, force: true });
+}
+console.log("retro pipeline: source aliasing/deduplication, replacement/shutdown/cancellation, metadata fallback, auth/timeout/context/save failures, citation/identity/expansion rejection, provenance-aware cache, and clean reinvocation passed");

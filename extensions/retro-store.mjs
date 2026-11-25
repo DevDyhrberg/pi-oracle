@@ -1,0 +1,359 @@
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { PROMPT_VERSION, RUBRIC_HASH, RUBRIC_VERSION, validateEvaluation } from "./retro-review.mjs";
+import { evidenceOriginsFor, isExecutableCandidateV2, validateCandidateSynthesis } from "./retro-parse.mjs";
+import { SELECTION_VERSION } from "./retro-evidence-selection.mjs";
+
+/** @typedef {import("./retro-review.mjs").SessionEvaluation} SessionEvaluation */
+/** @typedef {"scoring"|"review_ready"|"partial"|"cancelled"|"failed"|"complete"} RunStatus */
+/** @typedef {{sourceId:string,sessionId:string,familyId:string,name?:string,path:string|null,cwd:string|null,leafId:string|null,cutoff:{entryId:string|null,line:number|null,byteLength:number|null,capturedAt:string},fingerprint:string,warnings:string[],selectionVersion:string,availableRefs:{ref:string}[],excerpts:{ref:string,text:string}[],omissionAccounting?:{omittedEventCount:number,omittedCharCount:number,accounting:Record<string,unknown>}}} StoredSource */
+/** @typedef {{schemaVersion:2,runId:string,projectKey:string,createdAt:string,updatedAt:string,status:RunStatus,sources:StoredSource[],evaluations:SessionEvaluation[],scoringErrors:unknown[],candidates:unknown[],decisions:unknown[],guidance:unknown[],proposals:unknown[],outcomes:unknown[],followups:unknown[],warnings:unknown[],usage:unknown,reuseProvenance:{sourceId:string,runId:string,originalSourceId:string}[]}} RunReportV2 */
+/** @typedef {Omit<RunReportV2,"schemaVersion"|"reuseProvenance"> & {schemaVersion:1}} RunReportV1 */
+/** @typedef {RunReportV1|RunReportV2} StoredRunReport */
+/** @typedef {{report:StoredRunReport,warning:undefined}|{report:undefined,warning:string}} ReadRunReportResult */
+/** @typedef {{reports:StoredRunReport[],warnings:string[]}} ListedRunReports */
+
+/** POSIX mode bits enforce private storage; Windows ACLs are controlled by the host account and are not set here. */
+export const RUN_REPORT_VERSION = 2;
+export const MAX_RUN_REPORT_BYTES = 4 * 1024 * 1024;
+export const MAX_CITED_EXCERPTS_PER_SOURCE = 24_000;
+export const MAX_STORED_MANIFEST_BYTES = 4_000;
+const MAX_LISTED_RUNS = 1_000;
+const REPORT_FIELDS_V1 = ["schemaVersion", "runId", "projectKey", "createdAt", "updatedAt", "status", "sources", "evaluations", "scoringErrors", "candidates", "decisions", "guidance", "proposals", "outcomes", "followups", "warnings", "usage"];
+const REPORT_FIELDS_V2 = [...REPORT_FIELDS_V1, "reuseProvenance"];
+const STATUSES = new Set(["scoring", "review_ready", "partial", "cancelled", "failed", "complete"]);
+const SECRET_KEY = /^(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password)$/i;
+const SECRET_TEXT = /-----BEGIN (?:OPENSSH |RSA |DSA |EC )?PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+\/-]+=*/i;
+const SECRET_ASSIGNMENT = /\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password)\s*[:=]\s*(?!["']?\[REDACTED\])(?:"[^"]+"|'[^']+'|[^\s,;}]+)/i;
+// Known credential patterns only; arbitrary sensitive prose cannot be detected comprehensively.
+const writeQueues = new Map();
+/** @param {string} text */
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+/** @param {unknown} value @returns {value is Record<string, any>} */
+const isRecord = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+/** @param {unknown} value */
+const isoDate = (value) => typeof value === "string" && Number.isFinite(Date.parse(value));
+
+/** Matches Pi's PI_CODING_AGENT_DIR override and default agent directory. */
+export function getAgentDirectory() {
+	return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+}
+/** @param {string} cwd */
+export function canonicalProjectPath(cwd) {
+	return realpathSync(resolve(cwd));
+}
+/** @param {string} cwd @param {string} [agentDirectory] */
+export function projectKeyFor(cwd, agentDirectory = getAgentDirectory()) {
+	void agentDirectory;
+	return sha256(canonicalProjectPath(cwd));
+}
+/** @param {string} cwd @param {string} [agentDirectory] */
+export function projectStorePath(cwd, agentDirectory = getAgentDirectory()) {
+	const root = resolve(agentDirectory);
+	let canonicalRoot = root;
+	try {
+		if (lstatSync(root).isSymbolicLink()) throw new Error("Unsafe agent directory");
+		canonicalRoot = realpathSync(root);
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") throw error;
+	}
+	return join(canonicalRoot, "retro", projectKeyFor(cwd), "runs");
+}
+
+/** Create private directories under the trusted agent root, refusing links in the store tree. @param {string} agentDirectory @param {string[]} children */
+function ensureStoreDirectories(agentDirectory, children) {
+	const requestedRoot = resolve(agentDirectory);
+	mkdirSync(requestedRoot, { recursive: true, mode: 0o700 });
+	const rootStat = lstatSync(requestedRoot);
+	if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error("Unsafe agent directory");
+	const canonicalRoot = realpathSync(requestedRoot);
+	let current = canonicalRoot;
+	for (const child of children) {
+		current = join(current, child);
+		try {
+			mkdirSync(current, { mode: 0o700 });
+		} catch (error) {
+			if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EEXIST") throw error;
+		}
+		const stat = lstatSync(current);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Unsafe store directory: ${current}`);
+		if (process.platform !== "win32") chmodSync(current, 0o700);
+	}
+	return { root: canonicalRoot, directory: current };
+}
+
+/** @param {string} cwd @param {string} runId @param {string} [agentDirectory] */
+export function reportPathFor(cwd, runId, agentDirectory = getAgentDirectory()) {
+	if (!isUuid(runId)) throw new Error("Invalid run ID");
+	return join(projectStorePath(cwd, agentDirectory), runId, "report.json");
+}
+/** @param {unknown} value */
+function isUuid(value) {
+	return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+/** @param {string} cwd @param {{agentDirectory?:string,now?:string|Date}} [options] @returns {RunReportV2} */
+export function createRunReport(cwd, { agentDirectory = getAgentDirectory(), now = new Date() } = {}) {
+	const timestamp = (now instanceof Date ? now : new Date(now)).toISOString();
+	return {
+		schemaVersion: RUN_REPORT_VERSION, runId: randomUUID(), projectKey: projectKeyFor(cwd, agentDirectory), createdAt: timestamp, updatedAt: timestamp,
+		status: "scoring", sources: [], evaluations: [], scoringErrors: [], candidates: [], decisions: [], guidance: [], proposals: [], outcomes: [], followups: [], warnings: [], usage: {}, reuseProvenance: [],
+	};
+}
+
+/** @param {unknown} value @param {string} label */
+function assertJsonSafe(value, label) {
+	try { JSON.stringify(value); } catch { throw new Error(`${label} is not JSON serializable`); }
+	/** @param {unknown} item */
+	const visit = (item) => {
+		if (typeof item === "string") {
+			if (SECRET_TEXT.test(item) || SECRET_ASSIGNMENT.test(item)) throw new Error(`${label} contains credential-bearing text`);
+			return;
+		}
+		if (Array.isArray(item)) { for (const child of item) visit(child); return; }
+		if (!isRecord(item)) return;
+		for (const [key, child] of Object.entries(item)) {
+			if (SECRET_KEY.test(key) && child !== "[REDACTED]") throw new Error(`${label} contains an unredacted credential field`);
+			visit(child);
+		}
+	};
+	visit(value);
+}
+
+/** Validate without changing legacy bytes or inventing v2 provenance. @param {unknown} raw @param {string} cwd @param {string} [agentDirectory] @returns {StoredRunReport} */
+export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()) {
+	if (!isRecord(raw)) throw new Error("Invalid run report fields");
+	if (![1, RUN_REPORT_VERSION].includes(raw.schemaVersion)) throw new Error("Unsupported run report version");
+	if (Object.keys(raw).length !== (raw.schemaVersion === 1 ? REPORT_FIELDS_V1 : REPORT_FIELDS_V2).length || Object.keys(raw).some((key) => !(raw.schemaVersion === 1 ? REPORT_FIELDS_V1 : REPORT_FIELDS_V2).includes(key))) throw new Error("Invalid run report fields");
+	const report = /** @type {Record<string, any>} */ (raw);
+	if (!isUuid(report.runId) || report.projectKey !== projectKeyFor(cwd, agentDirectory) || !isoDate(report.createdAt) || !isoDate(report.updatedAt) || !STATUSES.has(report.status)) throw new Error("Invalid run report identity or status");
+	for (const field of ["sources", "evaluations", "scoringErrors", "candidates", "decisions", "guidance", "proposals", "outcomes", "followups", "warnings"]) if (!Array.isArray(report[field])) throw new Error(`Run report ${field} must be an array`);
+	if (!isRecord(report.usage)) throw new Error("Run report usage must be an object");
+	const sources = new Map();
+	for (const item of report.sources) {
+		if (!isRecord(item) || Object.keys(item).some((key) => !["sourceId", "sessionId", "familyId", "name", "path", "cwd", "leafId", "cutoff", "fingerprint", "warnings", "selectionVersion", "availableRefs", "excerpts", "omissionAccounting"].includes(key))) throw new Error("Invalid stored source fields");
+		if ((item.name !== undefined && (typeof item.name !== "string" || item.name.length > 500)) || ["sourceId", "sessionId", "familyId", "fingerprint", "selectionVersion"].some((key) => typeof item[key] !== "string" || !item[key]) || (item.path !== null && (typeof item.path !== "string" || !isAbsolute(item.path))) || (item.cwd !== null && (typeof item.cwd !== "string" || !isAbsolute(item.cwd))) || (item.leafId !== null && typeof item.leafId !== "string") || !isRecord(item.cutoff) || Object.keys(item.cutoff).some((key) => !["entryId", "line", "byteLength", "capturedAt"].includes(key)) || !isoDate(item.cutoff.capturedAt) || (item.cutoff.entryId !== undefined && item.cutoff.entryId !== null && typeof item.cutoff.entryId !== "string") || (item.cutoff.line !== undefined && item.cutoff.line !== null && (!Number.isSafeInteger(item.cutoff.line) || item.cutoff.line < 0)) || (item.cutoff.byteLength !== undefined && item.cutoff.byteLength !== null && (!Number.isSafeInteger(item.cutoff.byteLength) || item.cutoff.byteLength < 0)) || !Array.isArray(item.warnings) || !Array.isArray(item.availableRefs) || !Array.isArray(item.excerpts)) throw new Error("Invalid stored source metadata");
+		if (!/^[a-f0-9]{64}$/i.test(item.fingerprint)) throw new Error("Stored source fingerprint must be SHA-256 hex");
+		if (sources.has(item.sourceId) || item.warnings.some((warning) => typeof warning !== "string")) throw new Error("Duplicate source ID or invalid warnings");
+		if (Buffer.byteLength(JSON.stringify(item.availableRefs), "utf8") > MAX_STORED_MANIFEST_BYTES) throw new Error("Stored evidence manifest exceeds 4,000 serialized bytes");
+		const refs = new Set();
+		for (const ref of item.availableRefs) {
+			if (!isRecord(ref) || Object.keys(ref).some((key) => !["ref", "entryId", "line", "kind", "timelineIndex"].includes(key)) || typeof ref.ref !== "string" || !ref.ref || refs.has(ref.ref) || (ref.entryId !== undefined && ref.entryId !== null && typeof ref.entryId !== "string") || (ref.line !== undefined && ref.line !== null && (!Number.isSafeInteger(ref.line) || ref.line < 0)) || (ref.timelineIndex !== undefined && (!Number.isSafeInteger(ref.timelineIndex) || ref.timelineIndex < 0)) || (ref.kind !== undefined && !["user", "assistant", "tool-call", "tool-result", "nested-call", "instruction", "gap"].includes(ref.kind))) throw new Error("Invalid available evidence refs");
+			refs.add(ref.ref);
+		}
+		let excerptChars = 0;
+		const citationRefs = new Set();
+		for (const excerpt of item.excerpts) {
+			if (!isRecord(excerpt) || Object.keys(excerpt).some((key) => key !== "ref" && key !== "text") || typeof excerpt.ref !== "string" || typeof excerpt.text !== "string" || !excerpt.text || citationRefs.has(excerpt.ref)) throw new Error("Invalid stored excerpt");
+			citationRefs.add(excerpt.ref);
+			excerptChars += excerpt.text.length;
+		}
+		if (excerptChars > MAX_CITED_EXCERPTS_PER_SOURCE) throw new Error("Stored excerpts exceed the per-source limit");
+		if (item.omissionAccounting !== undefined) {
+			const omission = item.omissionAccounting;
+			if (!isRecord(omission) || Object.keys(omission).some((key) => !["omittedEventCount", "omittedCharCount", "accounting"].includes(key)) || !Number.isSafeInteger(omission.omittedEventCount) || omission.omittedEventCount < 0 || !Number.isSafeInteger(omission.omittedCharCount) || omission.omittedCharCount < 0 || !isRecord(omission.accounting) || Object.keys(omission.accounting).some((key) => !["evidenceBytes", "manifestBytes", "warningBytes", "metadataBytes", "warningsOmitted", "manifestRefsOmitted", "promptContextTokens"].includes(key)) || Object.entries(omission.accounting).some(([key, value]) => key === "promptContextTokens" ? value !== null && (!Number.isSafeInteger(value) || value < 0) : !Number.isSafeInteger(value) || value < 0)) throw new Error("Invalid omission accounting");
+		}
+		if ([...citationRefs].some((ref) => refs.has(ref))) throw new Error("Manifest refs must not duplicate supplied evidence refs");
+		assertJsonSafe(item, "Stored source");
+		sources.set(item.sourceId, { source: item, citationRefs: [...citationRefs], expansionRefs: [...refs] });
+	}
+	for (const evaluation of report.evaluations) {
+		if (!isRecord(evaluation)) throw new Error("Invalid stored evaluation");
+		const source = sources.get(evaluation.sourceId);
+		if (!source || source.source.fingerprint !== evaluation.sourceFingerprint || source.source.selectionVersion !== evaluation.selectionVersion) throw new Error("Evaluation does not match a stored source");
+		try {
+			validateEvaluation(evaluation, {
+				sourceId: source.source.sourceId, sourceFingerprint: source.source.fingerprint, selectionVersion: source.source.selectionVersion,
+				judge: evaluation.judge, citationRefs: source.citationRefs, expansionRefs: source.expansionRefs,
+				rubricVersion: RUBRIC_VERSION, rubricHash: RUBRIC_HASH, promptVersion: PROMPT_VERSION,
+			});
+			if (evaluation.selectionVersion !== SELECTION_VERSION) throw new Error(`selectionVersion ${evaluation.selectionVersion} is not supported`);
+		} catch (error) {
+			throw new Error(`Unsupported or invalid stored evaluation: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	if (report.candidates.length > 10) throw new Error("Too many persisted candidates");
+	const eligibleSources = /** @type {any[]} */ (report.evaluations.flatMap((/** @type {any} */ evaluation) => {
+		const source = sources.get(evaluation.sourceId)?.source;
+		if (!source) return [];
+		return [{ sourceId: source.sourceId, sessionId: source.sessionId, familyId: source.familyId, familyUncertain: source.warnings.some((/** @type {string} */ warning) => warning.includes("family is unverifiable") || warning.includes("family unverifiable")), evaluationId: `${source.sourceId}:${source.fingerprint}`, evidenceOrigins: evidenceOriginsFor(source.excerpts), observations: evaluation.observations.filter((/** @type {any} */ observation) => observation.dimensionIds.some((/** @type {string} */ id) => evaluation.dimensions.find((/** @type {any} */ dimension) => dimension.id === id)?.score !== null && evaluation.dimensions.find((/** @type {any} */ dimension) => dimension.id === id)?.score < 0.5)) }];
+	}));
+	const candidates = new Map();
+	for (const stored of /** @type {any[]} */ (report.candidates)) {
+		if (!isRecord(stored) || !isExecutableCandidateV2(stored) || candidates.has(stored.id)) throw new Error("Invalid persisted candidate");
+		const { recurrence, impact, isolated, provenanceLimitations, ...modelFields } = stored;
+		const validated = validateCandidateSynthesis({ schemaVersion: 2, candidates: [modelFields] }, eligibleSources).candidates[0];
+		if (!isDeepStrictEqual(stored, validated)) throw new Error("Persisted candidate fields or derived provenance do not validate");
+		candidates.set(stored.id, stored);
+	}
+	const decisions = new Set();
+	for (const decision of /** @type {any[]} */ (report.decisions)) {
+		if (!isRecord(decision) || Object.keys(decision).length !== 2 || typeof decision.candidateId !== "string" || !candidates.has(decision.candidateId) || !["accepted", "skipped", "cancelled"].includes(decision.decision) || decisions.has(decision.candidateId)) throw new Error("Invalid candidate decision");
+		decisions.add(decision.candidateId);
+	}
+	for (const field of ["guidance", "proposals", "outcomes", "followups"]) if (report[field].length) throw new Error(`Run report ${field} must remain empty until its owning validator is available`);
+	if (report.schemaVersion === 2 && (!Array.isArray(report.reuseProvenance) || report.reuseProvenance.some((item) => !isRecord(item) || Object.keys(item).some((key) => !["sourceId", "runId", "originalSourceId"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || !isUuid(item.runId) || typeof item.originalSourceId !== "string" || item.originalSourceId !== item.sourceId || !report.evaluations.some(/** @param {any} evaluation */ (evaluation) => evaluation.sourceId === item.sourceId)) || new Set(report.reuseProvenance.map((item) => item.sourceId)).size !== report.reuseProvenance.length)) throw new Error("Invalid reuse provenance");
+	for (const item of report.scoringErrors) {
+		if (!isRecord(item) || Object.keys(item).some((key) => !["sourceId", "code", "message"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || typeof item.code !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(item.code) || typeof item.message !== "string" || !item.message || item.message.length > 500) throw new Error("Invalid scoring error metadata");
+	}
+	if (Object.keys(report.usage).some((key) => key !== "requests") || (report.usage.requests !== undefined && !Array.isArray(report.usage.requests))) throw new Error("Invalid run report usage metadata");
+	for (const item of report.usage.requests ?? []) {
+		const identity = /** @param {unknown} value */ (value) => isRecord(value) && Object.keys(value).every((key) => ["provider", "model", "responseModel"].includes(key)) && ["provider", "model", "responseModel"].every((key) => value[key] === null || typeof value[key] === "string");
+		if (!isRecord(item) || Object.keys(item).some((key) => !["sourceId", "requestIndex", "requested", "reported", "usage"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || !Number.isSafeInteger(item.requestIndex) || item.requestIndex < 0 || !identity(item.requested) || !identity(item.reported) || !isRecord(item.usage) || Object.keys(item.usage).some((key) => !["status", "value"].includes(key)) || !["available", "unavailable"].includes(item.usage.status)) throw new Error("Invalid run report usage entry");
+		if (item.usage.status === "unavailable" && (item.usage.value !== undefined || Object.keys(item.usage).length !== 1)) throw new Error("Invalid unavailable usage metadata");
+		if (item.usage.status === "available") {
+			const value = item.usage.value;
+			if (!isRecord(value) || Object.keys(value).some((key) => !["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h", "reasoning", "totalTokens", "cost"].includes(key)) || !["input", "output", "cacheRead", "cacheWrite", "totalTokens"].every((key) => Number.isFinite(value[key]) && value[key] >= 0) || ["cacheWrite1h", "reasoning"].some((key) => value[key] !== undefined && (!Number.isFinite(value[key]) || value[key] < 0)) || !isRecord(value.cost) || Object.keys(value.cost).some((key) => !["input", "output", "cacheRead", "cacheWrite", "total", "totalFromProvider"].includes(key)) || !["input", "output", "cacheRead", "cacheWrite", "total"].every((key) => Number.isFinite(value.cost[key]) && value.cost[key] >= 0) || (value.cost.totalFromProvider !== undefined && typeof value.cost.totalFromProvider !== "boolean")) throw new Error("Invalid usage values");
+		}
+		assertJsonSafe(item, "Usage metadata");
+	}
+	if (report.warnings.some(/** @param {unknown} warning */ (warning) => typeof warning !== "string")) throw new Error("Run report warnings must be strings");
+	assertJsonSafe(report, "Run report");
+	const serialized = JSON.stringify(report);
+	if (Buffer.byteLength(serialized, "utf8") > MAX_RUN_REPORT_BYTES) throw new Error("Run report exceeds 4 MiB");
+	return /** @type {StoredRunReport} */ (report);
+}
+
+/** @param {string} path */
+function assertSafeReportDestination(path) {
+	for (let current = dirname(path); ; current = dirname(current)) {
+		const stat = lstatSync(current);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Unsafe report ancestor: ${current}`);
+		if (current === dirname(current)) break;
+	}
+	try {
+		const stat = lstatSync(path);
+		if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) throw new Error("Unsafe report destination (symlink, non-file, or hardlink)");
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") throw error;
+	}
+}
+
+/** @param {string} path @param {string} text @param {(()=>void|Promise<void>)|undefined} afterTempWrite */
+async function atomicWrite(path, text, afterTempWrite) {
+	assertSafeReportDestination(path);
+	const tempPath = join(dirname(path), `.report.${randomUUID()}.tmp`);
+	let fd;
+	try {
+		fd = openSync(tempPath, "wx", 0o600);
+		writeFileSync(fd, text, "utf8");
+		fsyncSync(fd);
+		closeSync(fd); fd = undefined;
+		if (process.platform !== "win32") chmodSync(tempPath, 0o600);
+		if (afterTempWrite) await afterTempWrite();
+		assertSafeReportDestination(path);
+		if (existsSync(path)) renameSync(tempPath, path);
+		else {
+			// Linking publishes a fully-written file without replacing a concurrently-created report.
+			linkSync(tempPath, path);
+			unlinkSync(tempPath);
+		}
+	} catch (error) {
+		if (fd !== undefined) closeSync(fd);
+		try { unlinkSync(tempPath); } catch { /* already removed or never created */ }
+		throw error;
+	}
+}
+
+/** Serialize same-process writes to the same unique run. @param {string} key @param {()=>void} operation */
+function serializeWrite(key, operation) {
+	const prior = writeQueues.get(key) ?? Promise.resolve();
+	const current = prior.catch(() => {}).then(operation);
+	writeQueues.set(key, current);
+	return current.finally(() => { if (writeQueues.get(key) === current) writeQueues.delete(key); });
+}
+
+/** Existing cached judgments and their source snapshots are append-only. @param {StoredRunReport} previous @param {StoredRunReport} next */
+function assertEvaluationAppendOnly(previous, next) {
+	if (next.evaluations.length < previous.evaluations.length || previous.evaluations.some((evaluation, index) => !isDeepStrictEqual(evaluation, next.evaluations[index]))) throw new Error("Existing evaluations are immutable and cannot be removed or replaced");
+	for (const evaluation of previous.evaluations) {
+		const oldSource = previous.sources.find((source) => source.sourceId === evaluation.sourceId);
+		const nextSource = next.sources.find((source) => source.sourceId === evaluation.sourceId);
+		if (!oldSource || !nextSource || !isDeepStrictEqual(oldSource, nextSource)) throw new Error("A source referenced by a stored evaluation is immutable");
+	}
+}
+
+/** Save atomically; the underscored hook is only for deterministic failure tests. @param {StoredRunReport} report @param {{cwd:string,agentDirectory?:string,_testHooks?:{afterTempWrite?:()=>void|Promise<void>}}} options */
+export async function saveRunReport(report, { cwd, agentDirectory = getAgentDirectory(), _testHooks } ) {
+	const snapshot = structuredClone(report);
+	const valid = validateRunReport(snapshot, cwd, agentDirectory);
+	const base = ensureStoreDirectories(agentDirectory, ["retro", valid.projectKey, "runs"]);
+	const runDirectory = join(base.directory, valid.runId);
+	try { mkdirSync(runDirectory, { mode: 0o700 }); }
+	catch (error) { if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EEXIST") throw error; }
+	const runStat = lstatSync(runDirectory);
+	if (runStat.isSymbolicLink() || !runStat.isDirectory()) throw new Error("Unsafe run directory");
+	if (process.platform !== "win32") chmodSync(runDirectory, 0o700);
+	const path = join(runDirectory, "report.json");
+	const text = JSON.stringify(valid);
+	return serializeWrite(path, async () => {
+		if (existsSync(path)) {
+			const existing = readRunReport(cwd, valid.runId, { agentDirectory });
+			if (!existing.report) throw new Error(existing.warning ?? "Existing run report is invalid");
+			assertEvaluationAppendOnly(existing.report, valid);
+		}
+		await atomicWrite(path, text, _testHooks?.afterTempWrite);
+		return path;
+	});
+}
+
+/** Read one report. Unsupported, corrupt, or oversized data is returned as a warning, not executable input. @param {string} cwd @param {string} runId @param {{agentDirectory?:string}} [options] @returns {ReadRunReportResult} */
+export function readRunReport(cwd, runId, { agentDirectory = getAgentDirectory() } = {}) {
+	const path = reportPathFor(cwd, runId, agentDirectory);
+	try {
+		assertSafeReportDestination(path);
+		const stat = lstatSync(path);
+		if (stat.size > MAX_RUN_REPORT_BYTES) return { report: undefined, warning: "Run report exceeds 4 MiB" };
+		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		if (!isRecord(parsed) || parsed.runId !== runId) return { report: undefined, warning: "Run report ID does not match its directory" };
+		try { return { report: validateRunReport(parsed, cwd, agentDirectory), warning: undefined }; }
+		catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			return { report: undefined, warning: message.startsWith("Unsupported") ? message : `Invalid run report: ${message}` };
+		}
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return { report: undefined, warning: "Run report not found" };
+		return { report: undefined, warning: `Could not read run report: ${error instanceof Error ? error.message : String(error)}` };
+	}
+}
+
+/** List bounded run history and surface invalid records as warnings. @param {string} cwd @param {{agentDirectory?:string}} [options] @returns {ListedRunReports} */
+export function listRunReports(cwd, { agentDirectory = getAgentDirectory() } = {}) {
+	const runsDirectory = projectStorePath(cwd, agentDirectory);
+	if (!existsSync(runsDirectory)) return { reports: [], warnings: [] };
+	try {
+		const stat = lstatSync(runsDirectory);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Unsafe runs directory");
+		const names = readdirSync(runsDirectory, { withFileTypes: true }).filter((entry) => entry.isDirectory() && isUuid(entry.name)).slice(0, MAX_LISTED_RUNS);
+		const reports = [], warnings = [];
+		for (const entry of names) {
+			const result = readRunReport(cwd, entry.name, { agentDirectory });
+			if (result.report) reports.push(result.report);
+			else if (result.warning !== "Run report not found") warnings.push(`${entry.name}: ${result.warning}`);
+		}
+		return { reports, warnings };
+	} catch (error) {
+		return { reports: [], warnings: [`Could not list run reports: ${error instanceof Error ? error.message : String(error)}`] };
+	}
+}
+
+/** Cache key includes all contract inputs and is unavailable unless judge identity is known. @param {{sourceFingerprint:string,rubricHash:string,promptVersion:string,selectionVersion:string,judge:{provider:string|null,model:string|null}}} input */
+export function evaluationCacheKey(input) {
+	if (!input || typeof input.sourceFingerprint !== "string" || !input.sourceFingerprint || typeof input.rubricHash !== "string" || !input.rubricHash || typeof input.promptVersion !== "string" || !input.promptVersion || typeof input.selectionVersion !== "string" || !input.selectionVersion || !input.judge || typeof input.judge.provider !== "string" || !input.judge.provider || typeof input.judge.model !== "string" || !input.judge.model) return undefined;
+	return sha256(JSON.stringify([input.sourceFingerprint, input.rubricHash, input.promptVersion, input.selectionVersion, input.judge.provider, input.judge.model]));
+}
+
+/** Find a prior validated evaluation by the exact contract cache key. Unknown judge identity disables reuse. @param {string} cwd @param {Parameters<typeof evaluationCacheKey>[0]} requested @param {{agentDirectory?:string}} [options] */
+export function findReusableEvaluation(cwd, requested, { agentDirectory = getAgentDirectory() } = {}) {
+	const key = evaluationCacheKey(requested);
+	if (!key) return undefined;
+	const listed = listRunReports(cwd, { agentDirectory });
+	for (const report of listed.reports) for (const evaluation of report.evaluations) {
+		const matchingRequest = ((/** @type {{requests?:any[]}} */ (report.usage)).requests ?? []).some((request) => request.sourceId === evaluation.sourceId && request.requested.provider === requested.judge.provider && request.requested.model === requested.judge.model && request.reported.provider === requested.judge.provider && (request.reported.responseModel ?? request.reported.model) === requested.judge.model && evaluation.judge.provider === requested.judge.provider && evaluation.judge.model === requested.judge.model);
+		if (matchingRequest && evaluation.sourceFingerprint === requested.sourceFingerprint && evaluation.rubricHash === requested.rubricHash && evaluation.promptVersion === requested.promptVersion && evaluation.selectionVersion === requested.selectionVersion) return { evaluation, source: report.sources.find((source) => source.sourceId === evaluation.sourceId), runId: report.runId, sourceId: evaluation.sourceId };
+	}
+	return undefined;
+}

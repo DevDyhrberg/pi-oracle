@@ -1,0 +1,30 @@
+{
+	"name": "oracle-pi",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Oracle — evidence-backed session retrospectives for Pi",
+	"keywords": [
+		"pi-package"
+	],
+	"pi": {
+		"extensions": [
+			"./extensions/retro.ts"
+		],
+		"skills": [
+			"./skills"
+		]
+	},
+	"scripts": {
+		"check": "node scripts/check-retro-parse.mjs && node scripts/check-extension-load.mjs && node scripts/check-retro-evidence.mjs && node scripts/check-retro-review.mjs && node scripts/check-retro-store.mjs && node scripts/check-retro-model.mjs",
+		"typecheck": "tsc --noEmit --allowJs --checkJs --target ES2022 --module preserve --moduleResolution bundler --types node extensions/retro.ts extensions/retro-evidence.mjs extensions/retro-review.mjs extensions/retro-store.mjs extensions/retro-model.ts scripts/check-retro-review-types.ts"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"devDependencies": {
+		"@modelcontextprotocol/sdk": "^1.32.2",
+		"@types/node": "^22.19.19",
+		"typescript": "^7.0.2"
+	}
+}

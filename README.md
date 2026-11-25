@@ -1,22 +1,40 @@
 # Oracle
 
-Oracle is a Pi extension for reviewing coding-agent sessions. Run `/retro` to review one session or the ten most recent sessions for the current workspace. Oracle scores selected sessions using the active Pi model, keeps local reports, and groups recurring findings into suggested improvements.
+**Session retrospectives for [Pi](https://pi.dev).** Oracle adds `/retro` to help you spot where coding-agent sessions got stuck, where you had to repeat yourself, and what you could change before the next session.
 
-## Install from GitHub
+## Quick start
 
-Once the repository is published, replace `OWNER` with the GitHub account or organization that owns it:
+Install Oracle from a terminal where `pi` is available:
 
 ```sh
-pi install git:github.com/OWNER/oracle-pi
+pi install git:github.com/DevDyhrberg/oracle-pi
 ```
 
-If you previously installed the development checkout, remove its entry after the GitHub install succeeds. Use `pi list` to find the old source, then pass it to `pi remove`. This unregisters a local-path install without deleting its source folder. Restart Pi and run `/retro`.
+Open Pi in the same directory where you ran the sessions you want to review, with a model configured. If Pi is already open, run `/reload`. Then, when the agent is idle, run:
 
-For a private repository, Git must already be able to authenticate to GitHub from the terminal where you run Pi.
+```text
+/retro
+```
+
+Pick one session for a closer look, or review up to ten recent sessions to look for recurring problems. Oracle sends selected excerpts to your configured model provider; see [Session data](#session-data) before reviewing sensitive work.
+
+Already cloned Oracle? Run `pi install .` from its root instead. If you're switching from a local install to GitHub, use `pi list` to find the old source and `pi remove <old-source>` to unregister it after the GitHub install succeeds. This doesn't delete your checkout. If the GitHub repository is private, Git needs access from the terminal where you install it.
+
+## How `/retro` works
+
+1. **Scores each selected session.** Oracle uses your active Pi model to assess avoidable rework, adherence to instructions, and how much correction the user had to do. Missing historical instructions aren't counted as violations.
+2. **Groups findings and cites the evidence.** Inspect cited excerpts before deciding whether the suggestion fits. For example, if several sessions stalled on the same test command, Oracle might suggest documenting the working command in the repo's instructions.
+3. **Leaves implementation up to you.** Skip a finding or ask Pi to implement a suggested rule, skill, check, or tool plan. Scoring doesn't edit your project files. If you choose implementation, you're authorizing an agent turn, not approving an exact diff. Global changes require separate confirmation.
+
+To bypass the picker, pass a Pi session file directly:
+
+```text
+/retro /path/to/session.jsonl
+```
 
 ## Session data
 
-Oracle reads Pi session history. Evaluation can send selected session excerpts and tool output to your configured model provider. Local reports may also contain excerpts; do not commit or share them without reviewing their contents.
+Scoring can send selected session excerpts, including tool output, to your configured model provider. Oracle saves reports at `~/.pi/agent/retro/<project-key>/runs/<run-id>/report.json` by default, or under `PI_CODING_AGENT_DIR` if set. Reports may contain session excerpts; review them before sharing or committing them.
 
 ## Development
 

@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { extractBalancedObject } from "./retro-parse.mjs";
-
 /** @typedef {"good"|"acceptable"|"poor"|"severe"|"insufficient_evidence"|"not_applicable"} EvaluationLabel */
 /** @typedef {"efficiency"|"instruction_compliance"|"human_effort"} DimensionId */
 /** @typedef {"missing_instruction"|"stale_instruction"|"missed_trigger"|"noncompliance"|"missing_capability"|"missing_check"|"unknown"} RootCause */
@@ -118,15 +116,17 @@ export function validateEvaluation(raw, context) {
 	return { kind: "evaluation", evaluation, failures };
 }
 
-/** Parse plain/fenced JSON with existing balanced-object extraction. Wrong-shaped valid JSON is deliberately preserved. @param {string} text @returns {unknown} */
+/** Parse one complete plain or fenced evaluation JSON payload. @param {string} text @returns {unknown} */
 export function parseEvaluationResponse(text) {
 	if (typeof text !== "string" || text.length > EVALUATION_LIMITS.response) throw new Error("evaluation response is missing or too large");
-	const fenced = text.match(/```(?:json|retro-evaluation)?\s*([\s\S]*?)(?:```|$)/i);
-	const candidate = (fenced ? fenced[1] : text).trim();
-	try { return JSON.parse(candidate); } catch { /* surrounding prose may require balanced extraction */ }
-	const extracted = extractBalancedObject(candidate);
-	if (extracted !== undefined) {
-		try { return JSON.parse(extracted); } catch { /* report the original malformed response below */ }
+	let candidate = text.trim();
+	const opening = candidate.match(/^```(?:json|retro-evaluation)?[ \t]*\r?\n/i);
+	if (opening) {
+		candidate = candidate.slice(opening[0].length);
+		candidate = candidate.replace(/\r?\n```[ \t]*$/, "").trim();
 	}
-	throw new Error("evaluation response is malformed or incomplete JSON");
+	let value;
+	try { value = JSON.parse(candidate); } catch { throw new Error("evaluation response is malformed, ambiguous, or incomplete JSON"); }
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("evaluation response must contain one JSON object");
+	return value;
 }

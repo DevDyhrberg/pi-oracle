@@ -65,6 +65,17 @@ try {
 	assert.equal(loadedLegacy.report.schemaVersion, 1, "version-1 reports remain readable");
 	assert.ok(!("reuseProvenance" in loadedLegacy.report), "legacy reports do not gain fabricated v2 provenance");
 	assert.equal(readFileSync(legacyPath, "utf8"), legacyBytes, "reading a legacy report preserves its bytes");
+	const oldSelectionCwd=join(temp,"projects","old-selection"); mkdirSync(oldSelectionCwd,{recursive:true});
+	const oldSelectionReport=createRunReport(oldSelectionCwd,{agentDirectory});
+	const oldSelectionSource={...structuredClone(source),cwd:oldSelectionCwd,selectionVersion:"2"};
+	const oldSelectionEvaluation={...structuredClone(evaluation),selectionVersion:"2"};
+	oldSelectionReport.sources.push(oldSelectionSource); oldSelectionReport.evaluations.push(oldSelectionEvaluation);
+	oldSelectionReport.usage={requests:[{...structuredClone(report.usage.requests[0]),sourceId:oldSelectionSource.sourceId}]};
+	await saveRunReport(oldSelectionReport,{cwd:oldSelectionCwd,agentDirectory});
+	assert.equal(readRunReport(oldSelectionCwd,oldSelectionReport.runId,{agentDirectory}).report.evaluations[0].selectionVersion,"2","version-2 selection reports remain readable");
+	assert.equal(findReusableEvaluation(oldSelectionCwd,{sourceFingerprint:oldSelectionEvaluation.sourceFingerprint,rubricHash:oldSelectionEvaluation.rubricHash,promptVersion:oldSelectionEvaluation.promptVersion,selectionVersion:SELECTION_VERSION,judge:oldSelectionEvaluation.judge},{agentDirectory}),undefined,"version-2 judgments are not reusable for version-3 scoring");
+	const unsupportedSelection=structuredClone(oldSelectionReport); unsupportedSelection.sources[0].selectionVersion="4"; unsupportedSelection.evaluations[0].selectionVersion="4";
+	await assert.rejects(()=>saveRunReport(unsupportedSelection,{cwd:oldSelectionCwd,agentDirectory}),/selectionVersion 4 is not supported/);
 	const invalidReuse = structuredClone(report); invalidReuse.reuseProvenance = [{ sourceId: source.sourceId, runId: "not-a-run-id", originalSourceId: source.sourceId }];
 	await assert.rejects(() => saveRunReport(invalidReuse, { cwd, agentDirectory }), /Invalid reuse provenance/);
 	const update = structuredClone(report); update.updatedAt = "2025-01-03T00:00:00.000Z"; update.warnings.push("synthetic update");
@@ -144,7 +155,7 @@ try {
 	await saveRunReport(storedExtraction, { cwd, agentDirectory });
 	const persistedSnapshot = readRunReport(cwd, storedExtraction.runId, { agentDirectory }).report.sources[0];
 	assert.deepEqual(persistedSnapshot.cutoff, extracted.snapshot.cutoff);
-	assert.deepEqual((await verifyJsonlSnapshot(persistedSnapshot)).snapshot.fingerprint, extracted.snapshot.fingerprint);
+	await assert.rejects(verifyJsonlSnapshot(persistedSnapshot), /locator proof is unavailable.*fresh capture/i);
 	const currentBranch = extractCurrentBranch([header, entry], { cwd });
 	assert.equal(currentBranch.snapshot.cutoff.byteLength, null);
 	const branchReport = createRunReport(cwd, { agentDirectory });

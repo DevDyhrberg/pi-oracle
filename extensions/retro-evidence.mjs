@@ -12,6 +12,7 @@ const RETRO_CUSTOM = /^(?:retro-(?:prompt|findings|report|review|plan|implementa
 const RETRO_START = /^(?:# Implement accepted retro items(?:\r?\n|$)|# Plan accepted retro tools(?:\r?\n|$))/;
 const RETRO_REVIEW_START = "The user invoked `/retro`. Judge how the agent worked in the digest:";
 const MAX_TEXT = 100_000;
+const locatorFingerprints = new WeakMap();
 
 /** @param {unknown} value */
 const str = (value) => typeof value === "string" ? value : null;
@@ -413,6 +414,7 @@ function processRecords(records, { header = null, path = null, cwd = null, leafI
   if (str(header?.parentSession)) warnings.push("Fork family unverifiable from immediate parent path; using this sessionId");
   const selectedCompleteness = relevant.filter((record) => record.ancestryBroken || record.invalidId).map((record) => `${record.id ?? `line-${record.line}`} ${record.parentIsValid ? record.parentId ?? "" : JSON.stringify(record.parentId)} ${record.type}`).sort();
   const fingerprint = sha(JSON.stringify({ version: 2, sessionId: sourceIdentity, cwd: cwd ?? str(header?.cwd), branchIdentity, completeness: selectedCompleteness, identityPayload }));
+  const locatorFingerprint = sha(JSON.stringify(drafts.map(({ locator, line, blockIndex }) => [locator, line, blockIndex ?? null])));
   const sourceId = `src_${sha(`${sourceIdentity}\0${fingerprint}`).slice(0, 24)}`;
   const events = drafts.map((draft) => {
     const { locator, contentHash, secretFileAccess, ...fields } = draft;
@@ -422,10 +424,9 @@ function processRecords(records, { header = null, path = null, cwd = null, leafI
   const selectedLine = actualLeaf ? byId.get(actualLeaf)?.line ?? null : null;
   const includedLines = drafts.map((event) => event.line).filter((line) => typeof line === "number");
   const captureLine = includedLines.reduce((max, line) => Math.max(max, line), selectedLine ?? 0) || null;
-  return {
-    snapshot: { sourceId, sessionId: sourceIdentity, familyId, path, cwd: cwd ?? str(header?.cwd), leafId: actualLeaf, cutoff: { entryId: actualLeaf, line: captureLine, byteLength: byteCutoff, capturedAt }, fingerprint, warnings: [...new Set(warnings)] },
-    events,
-  };
+  const snapshot = { sourceId, sessionId: sourceIdentity, familyId, path, cwd: cwd ?? str(header?.cwd), leafId: actualLeaf, cutoff: { entryId: actualLeaf, line: captureLine, byteLength: byteCutoff, capturedAt }, fingerprint, warnings: [...new Set(warnings)] };
+  locatorFingerprints.set(snapshot, locatorFingerprint);
+  return { snapshot, events };
 }
 
 /** Extracts the captured branch as immutable evidence. Caller must pass the branch leaf captured with it. */
@@ -471,9 +472,10 @@ export async function extractJsonl(filePath, { cutoffBytes } = {}) {
 /** @param {any} snapshot */
 export async function verifyJsonlSnapshot(snapshot) {
   if (!snapshot?.path || !Number.isSafeInteger(snapshot.cutoff?.byteLength)) throw new Error("Snapshot has no verifiable disk cutoff");
+  if (!locatorFingerprints.has(snapshot)) throw new Error("Frozen physical locator proof is unavailable; create a fresh capture");
   let current;
   try { current = await extractJsonl(snapshot.path, { cutoffBytes: snapshot.cutoff.byteLength }); }
   catch (error) { throw new Error(`Source unavailable or truncated; create a fresh snapshot: ${String(error)}`); }
-  if (current.snapshot.fingerprint !== snapshot.fingerprint || current.snapshot.sourceId !== snapshot.sourceId) throw new Error("Source changed before frozen cutoff; create a fresh snapshot");
+  if (current.snapshot.fingerprint !== snapshot.fingerprint || current.snapshot.sourceId !== snapshot.sourceId || current.snapshot.cutoff.line !== snapshot.cutoff.line || (locatorFingerprints.has(snapshot) && locatorFingerprints.get(current.snapshot) !== locatorFingerprints.get(snapshot))) throw new Error("Source or physical evidence locators changed before frozen cutoff; create a fresh snapshot");
   return current;
 }

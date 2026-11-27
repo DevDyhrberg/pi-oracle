@@ -1,4 +1,4 @@
-export const SELECTION_VERSION = "2";
+export const SELECTION_VERSION = "3";
 /** Conservative UTF-8 byte ceiling for serialized event arrays; bytes are not model tokens. */
 export const EVIDENCE_BUDGET = 12_000;
 export const MANIFEST_BUDGET = 4_000;
@@ -33,6 +33,12 @@ function boundedEvent(event, budget) {
     }
     if (best) return best;
   }
+  if (event.arguments !== undefined) {
+    const { arguments: _arguments, ...withoutArguments } = event;
+    const fallback = { ...withoutArguments, argumentsUnavailable: true, truncated: true };
+    if (size(fallback) <= budget) return fallback;
+    if (typeof fallback.text === "string") return boundedEvent(fallback, budget);
+  }
   return null;
 }
 
@@ -53,8 +59,9 @@ export function selectEvidence(snapshot, events, { budget = EVIDENCE_BUDGET, man
     chosen.set(item.event.ref, bounded); return true;
   };
   const users = all.filter(({event}) => event.kind === "user");
-  const outcome = [...all].reverse().find(({event}) => event.kind === "assistant" && event.text);
-  const priority = [...new Map([...(users.length ? [users[0], ...users.slice(1)] : []), ...(outcome ? [outcome] : [])].map(item=>[item.event.ref,item])).values()];
+  const lastUserIndex = users.at(-1)?.index ?? -1;
+  const outcome = [...all].reverse().find(({event,index}) => index > lastUserIndex && event.kind === "assistant" && event.text);
+  const priority = [...new Map([...(users.length ? [users[0], ...(users.length > 1 ? users.slice(-1) : [])] : []), ...(outcome ? [outcome] : [])].map(item=>[item.event.ref,item])).values()];
   const priorityAllowance = Math.max(0, Math.floor((budget - 2) / Math.max(1, priority.length)));
   for (const item of priority) add(item, priorityAllowance);
   const failures = all.filter(({event}) => event.kind === "tool-result" && event.isError === true);
@@ -62,11 +69,12 @@ export function selectEvidence(snapshot, events, { budget = EVIDENCE_BUDGET, man
   for (const [failureIndex, failed] of failures.entries()) {
     const ambiguousFailure = failed.event.correlationAmbiguous || failed.event.correlationStatus === "ambiguous";
     const call = ambiguousFailure ? undefined : all.filter(({event,index}) => index < failed.index && event.kind === "tool-call" && event.toolCallId === failed.event.toolCallId && !event.correlationAmbiguous && event.correlationStatus !== "ambiguous").at(-1);
-    const recoveryCall = ambiguousFailure ? undefined : all.find(({event,index}) => index > failed.index && event.kind === "tool-call" && !event.correlationAmbiguous && event.correlationStatus !== "ambiguous" && all.some(({event: result, index: resultIndex}) => resultIndex > index && result.kind === "tool-result" && result.toolCallId === event.toolCallId && result.isError === false && !result.correlationAmbiguous && result.correlationStatus !== "ambiguous"));
-    const recovery = recoveryCall && all.find(({event,index}) => index > recoveryCall.index && event.kind === "tool-result" && event.toolCallId === recoveryCall.event.toolCallId && event.isError === false && !event.correlationAmbiguous && event.correlationStatus !== "ambiguous");
+    const recoveryCall = ambiguousFailure ? undefined : all.find(({event,index}) => index > failed.index && event.kind === "tool-call" && (!failed.event.toolName || event.toolName === failed.event.toolName) && !event.correlationAmbiguous && event.correlationStatus !== "ambiguous" && all.some(({event: result, index: resultIndex}) => resultIndex > index && result.kind === "tool-result" && result.toolCallId === event.toolCallId && (!event.toolName || result.toolName === event.toolName) && result.isError === false && !result.correlationAmbiguous && result.correlationStatus !== "ambiguous"));
+    const recovery = recoveryCall && all.find(({event,index}) => index > recoveryCall.index && event.kind === "tool-result" && event.toolCallId === recoveryCall.event.toolCallId && (!recoveryCall.event.toolName || event.toolName === recoveryCall.event.toolName) && event.isError === false && !event.correlationAmbiguous && event.correlationStatus !== "ambiguous");
+    const recoveryNote = recoveryCall && all.find(({event,index}) => index > failed.index && index < recoveryCall.index && event.kind === "assistant" && event.text);
     /** @type {{event:any,index:number}[]} */
     const window=[];
-    for (const item of [call, failed, recoveryCall, recovery]) if (item) window.push(item);
+    for (const item of [call, failed, recoveryNote, recoveryCall, recovery]) if (item) window.push(item);
     const remaining = Math.max(0, budget - size([...chosen.values()]));
     const perEvent = Math.floor(remaining / Math.max(1, (failures.length - failureIndex) * window.length));
     for (const item of window) add(item, perEvent);
@@ -99,13 +107,7 @@ export function selectEvidence(snapshot, events, { budget = EVIDENCE_BUDGET, man
   const sourceWarnings = [...(snapshot.warnings ?? [])];
   const warnings = [...sourceWarnings];
   if (!outcome || !suppliedRefs.has(outcome.event.ref)) warnings.push("Final outcome unavailable in supplied evidence");
-  if (failures.some(({event,index}) => {
-    if (event.correlationAmbiguous || event.correlationStatus === "ambiguous") return true;
-    const failedCall=all.filter(({event:e,index:i})=>i<index&&e.kind==="tool-call"&&e.toolCallId===event.toolCallId&&!e.correlationAmbiguous&&e.correlationStatus!=="ambiguous").at(-1);
-    const recoveryCall=all.find(({event:e,index:i})=>i>index&&e.kind==="tool-call"&&!e.correlationAmbiguous&&e.correlationStatus!=="ambiguous"&&all.some(({event:r,index:ri})=>ri>i&&r.kind==="tool-result"&&r.toolCallId===e.toolCallId&&r.isError===false&&!r.correlationAmbiguous&&r.correlationStatus!=="ambiguous"));
-    const recovery=recoveryCall&&all.find(({event:e,index:i})=>i>recoveryCall.index&&e.kind==="tool-result"&&e.toolCallId===recoveryCall.event.toolCallId&&e.isError===false&&!e.correlationAmbiguous&&e.correlationStatus!=="ambiguous");
-    return event.correlationAmbiguous||event.correlationStatus==="ambiguous"||!suppliedRefs.has(event.ref)||!failedCall||!suppliedRefs.has(failedCall.event.ref)||!recoveryCall||!suppliedRefs.has(recoveryCall.event.ref)||!recovery||!suppliedRefs.has(recovery.event.ref);
-  })) warnings.push("Failure/recovery evidence incomplete in supplied evidence");
+  if (failures.length) warnings.push("Failure/recovery evidence incomplete; chronology does not establish causal linkage");
   if (omitted.length) warnings.push(`${omitted.length} evidence events omitted`);
   if (availableRefs.length < manifestCandidates.length) warnings.push(`${manifestCandidates.length - availableRefs.length} contextual refs omitted from manifest`);
   const warningList = [];
@@ -149,21 +151,26 @@ export function expandEvidence(bundle, sourceResult, refs, { budget = EVIDENCE_B
   const known = bundle.events.map((/** @type {any} */ e)=>e.ref);
   const sourceIndex = new Map(sourceResult.events.map((/** @type {any} */ event) => [event.ref, event]));
   if (refs.some((ref) => !sourceIndex.has(ref))) throw new Error("Unknown or foreign evidence reference");
-  const additions = refs.map((ref) => sourceIndex.get(ref));
+  const sourceOrder = new Map(sourceResult.events.map((/** @type {any} */ event, /** @type {number} */ index) => [event.ref, index]));
+  const additions = refs.map((ref) => sourceIndex.get(ref)).sort((/** @type {any} */ a, /** @type {any} */ b) => sourceOrder.get(a.ref) - sourceOrder.get(b.ref));
   const selected = new Map(bundle.events.map((/** @type {any} */ e)=>[e.ref,e]));
-  const extra = [];
-  for (const event of additions) {
-    const currentBytes = Buffer.byteLength(JSON.stringify(extra));
-    const merged = [...selected.values(), ...extra];
-    const remainingTotal = EVIDENCE_BUDGET * 2 - Buffer.byteLength(JSON.stringify(merged)) - (merged.length ? 1 : 0);
-    const allowance = Math.min(budget - currentBytes - (extra.length ? 1 : 0), remainingTotal);
+  const minimums = additions.map((/** @type {any} */ event) => {
+    const minimum = { ...event, truncated: true };
+    if (typeof event.text === "string") minimum.text = "";
+    if (event.arguments !== undefined) { delete minimum.arguments; minimum.argumentsUnavailable = true; }
+    return size(event) <= size(minimum) ? event : minimum;
+  });
+  const minimumBytes = minimums.reduce((total, event) => total + size(event), 2 + Math.max(0, minimums.length - 1));
+  if (minimumBytes > budget) throw new Error("Expansion evidence records cannot fit budget");
+  const contentShare = additions.length ? Math.floor((budget - minimumBytes) / additions.length) : 0;
+  const extra = additions.map((/** @type {any} */ event, /** @type {number} */ index) => {
+    const allowance = size(minimums[index]) + contentShare;
     const bounded = boundedEvent(event, allowance);
     if (!bounded) throw new Error("Expansion evidence cannot fit budget");
-    const nextExtra = [...extra, bounded];
-    const nextMerged = [...selected.values(), ...nextExtra];
-    if (Buffer.byteLength(JSON.stringify(nextExtra)) > budget || Buffer.byteLength(JSON.stringify(nextMerged)) > EVIDENCE_BUDGET * 2) throw new Error("Expansion exceeds serialized evidence budget");
-    extra.push(bounded);
-  }
+    return bounded;
+  });
+  const expandedBytes = Buffer.byteLength(JSON.stringify(extra));
+  if (expandedBytes > budget || Buffer.byteLength(JSON.stringify([...selected.values(), ...extra])) > EVIDENCE_BUDGET * 2) throw new Error("Expansion exceeds serialized evidence budget");
   for (const event of extra) selected.set(event.ref, event);
   const order = new Map(sourceResult.events.map((/** @type {any} */ e, /** @type {number} */ i)=>[e.ref,i]));
   const events=[...selected.values()].sort((/** @type {any} */ a, /** @type {any} */ b)=>order.get(a.ref)-order.get(b.ref));
@@ -180,18 +187,12 @@ export function expandEvidence(bundle, sourceResult, refs, { budget = EVIDENCE_B
   }
   const omittedCharCount=missing.reduce((/** @type {number} */ n, /** @type {any} */ e)=>n+textSize(e),0)+sourceResult.events.reduce((/** @type {number} */ n, /** @type {any} */ e)=>n+(selected.has(e.ref)?Math.max(0,textSize(e)-textSize(selected.get(e.ref))):0),0);
   const suppliedRefs=new Set(events.map(event=>event.ref));
-  const outcome=[...sourceResult.events].reverse().find((/** @type {any} */ event)=>event.kind==="assistant"&&event.text);
+  const lastUserIndex=sourceResult.events.reduce((/** @type {number} */ last, /** @type {any} */ event, /** @type {number} */ index)=>event.kind==="user"?index:last,-1);
+  const outcome=sourceResult.events.findLast((/** @type {any} */ event, /** @type {number} */ index)=>index>lastUserIndex&&event.kind==="assistant"&&event.text);
   const failures=sourceResult.events.filter((/** @type {any} */ event)=>event.kind==="tool-result"&&event.isError===true);
   const warnings=[...(sourceResult.snapshot.warnings ?? sourceWarningsByBundle.get(bundle) ?? [])];
   if(!outcome||!suppliedRefs.has(outcome.ref)) warnings.push("Final outcome unavailable in supplied evidence");
-  if(failures.some((/** @type {any} */ event)=>{
-    if(event.correlationAmbiguous||event.correlationStatus==="ambiguous") return true;
-    const resultIndex=sourceResult.events.indexOf(event);
-    const call=sourceResult.events.slice(0,resultIndex).filter((/** @type {any} */ item)=>item.kind==="tool-call"&&item.toolCallId===event.toolCallId&&!item.correlationAmbiguous&&item.correlationStatus!=="ambiguous").at(-1);
-    const recoveryCall=sourceResult.events.find((/** @type {any} */ item, /** @type {number} */ index)=>index>resultIndex&&item.kind==="tool-call"&&!item.correlationAmbiguous&&item.correlationStatus!=="ambiguous"&&sourceResult.events.some((/** @type {any} */ result, /** @type {number} */ resultAt)=>resultAt>index&&result.kind==="tool-result"&&result.toolCallId===item.toolCallId&&result.isError===false&&!result.correlationAmbiguous&&result.correlationStatus!=="ambiguous"));
-    const recovery=recoveryCall&&sourceResult.events.find((/** @type {any} */ item, /** @type {number} */ index)=>index>sourceResult.events.indexOf(recoveryCall)&&item.kind==="tool-result"&&item.toolCallId===recoveryCall.toolCallId&&item.isError===false&&!item.correlationAmbiguous&&item.correlationStatus!=="ambiguous");
-    return !suppliedRefs.has(event.ref)||!call||!suppliedRefs.has(call.ref)||!recoveryCall||!suppliedRefs.has(recoveryCall.ref)||!recovery||!suppliedRefs.has(recovery.ref);
-  })) warnings.push("Failure/recovery evidence incomplete in supplied evidence");
+  if(failures.length) warnings.push("Failure/recovery evidence incomplete; chronology does not establish causal linkage");
   if(missing.length) warnings.push(`${missing.length} evidence events omitted`);
   if(availableRefs.length<sourceResult.events.filter((/** @type {any} */ event)=>!suppliedRefs.has(event.ref)&&anchors.some(anchor=>Math.abs(anchor-order.get(event.ref))<=2)).length) warnings.push("Contextual refs omitted from manifest");
   const warningList=[];
@@ -199,7 +200,7 @@ export function expandEvidence(bundle, sourceResult, refs, { budget = EVIDENCE_B
   for(const warning of [...new Set(warnings)]) { const next=Buffer.byteLength(JSON.stringify(warning))+1; if(warningBytes+next>1_000) break; warningList.push(warning); warningBytes+=next; }
   const warningsOmitted=Math.max(0,new Set(warnings).size-warningList.length);
   const eligibleManifestRefs=sourceResult.events.filter((/** @type {any} */ event)=>!suppliedRefs.has(event.ref)&&anchors.some(anchor=>Math.abs(anchor-order.get(event.ref))<=2)).length;
-  const expanded={...bundle,events,availableRefs,omittedEventCount:missing.length,omittedCharCount,warnings:warningList,expansionUsed:true,suppliedRefs:[...new Set([...(bundle.suppliedRefs??known),...refs])],accounting:{...bundle.accounting,evidenceBytes:Buffer.byteLength(JSON.stringify(events)),manifestBytes:Buffer.byteLength(JSON.stringify(availableRefs)),warningBytes:Buffer.byteLength(JSON.stringify(warningList)),metadataBytes:Buffer.byteLength(JSON.stringify({sourceId:bundle.sourceId,omittedEventCount:missing.length,omittedCharCount})),warningsOmitted,manifestRefsOmitted:Math.max(0,eligibleManifestRefs-availableRefs.length)}};
+  const expanded={...bundle,events,availableRefs,omittedEventCount:missing.length,omittedCharCount,warnings:warningList,expansionUsed:true,suppliedRefs:[...new Set([...(bundle.suppliedRefs??known),...refs])].sort((a,b)=>sourceOrder.get(a)-sourceOrder.get(b)),accounting:{...bundle.accounting,evidenceBytes:Buffer.byteLength(JSON.stringify(events)),manifestBytes:Buffer.byteLength(JSON.stringify(availableRefs)),warningBytes:Buffer.byteLength(JSON.stringify(warningList)),metadataBytes:Buffer.byteLength(JSON.stringify({sourceId:bundle.sourceId,omittedEventCount:missing.length,omittedCharCount})),warningsOmitted,manifestRefsOmitted:Math.max(0,eligibleManifestRefs-availableRefs.length)}};
   sourceWarningsByBundle.set(expanded, sourceWarningsByBundle.get(bundle) ?? []);
   return expanded;
 }

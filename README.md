@@ -7,7 +7,7 @@
 Install the extension from a terminal where `pi` is available:
 
 ```sh
-pi install git:github.com/DevDyhrberg/oracle-pi
+pi install git:github.com/DevDyhrberg/pi-oracle
 ```
 
 Open Pi in the same directory where you ran the sessions you want to review, with a model configured. If Pi is already open, run `/reload`. Then, when the agent is idle, run:

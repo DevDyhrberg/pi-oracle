@@ -39,12 +39,12 @@ The coordinator records completion next to the task entry only after reviewing t
 
 ## Task queue
 
-The initial Git commit (`4b73a88`) already contains work for tasks 01–08. The baseline below identifies what to verify, not which acceptance criteria passed. Task 03 has a recorded completion receipt. Review the remaining tasks in dependency order and record evidence for criteria already met before implementing gaps. Delivery gates still require review.
+The initial Git commit (`4b73a88`) already contains work for tasks 01–08. The baseline below identifies what to verify; the receipts record reviewed completion. Review the remaining tasks in dependency order and record evidence for criteria already met before implementing gaps. Delivery gates still require review.
 
 | ID | Handoff | Depends on | Deliverable |
 |---|---|---|---|
-| 01 | [Validation foundation](tasks/01-validation-foundation.md) | — | Working typecheck and preserved regression baseline |
-| 02 | [Ordered evidence](tasks/02-ordered-evidence.md) | 01 | Read-only, branch-aware timelines and stable references |
+| 01 | [Validation foundation](tasks/01-validation-foundation.md) — **complete** | — | Working typecheck and preserved regression baseline |
+| 02 | [Ordered evidence](tasks/02-ordered-evidence.md) — **complete** | 01 | Read-only, branch-aware timelines and stable references |
 | 03 | [Bounded evidence](tasks/03-bounded-evidence.md) — **complete** | 02 | Sequence-preserving selection and reference-only expansion |
 | 04 | [Evaluation contract](tasks/04-evaluation-contract.md) | 01 | Versioned rubrics, validated results, citation checks |
 | 05 | [Isolated model calls](tasks/05-isolated-model-calls.md) | 01 | Tool-free model calls with cancellation and limits |
@@ -58,6 +58,10 @@ The initial Git commit (`4b73a88`) already contains work for tasks 01–08. The 
 | 13 | [Follow-up evaluation](tasks/13-follow-up-evaluation.md) | 12 | Evidence-backed opportunity and recurrence evaluation |
 | 14 | [Follow-up UI](tasks/14-follow-up-ui.md) | 13 | Manual verification picker and comparable trend summaries |
 | 15 | [Release verification](tasks/15-release-verification.md) | 14 | Full regression matrix, usage docs, rollout checklist |
+
+**Task 01 completion receipt:** Verified `aa092f2` without code or dependency changes. A clean temporary checkout passed `npm ci --offline`, `npm run typecheck`, and `npm run check` (Node 26.10.0, npm 12.2.0, local TypeScript 7.0.2). A temporary incompatible field in a JavaScript contract failed typecheck as expected; typecheck passed again after removal. Pi dependencies remain peers, and package entry points and bundled skills are unchanged.
+
+**Task 02 completion receipt:** Reviewed `task-02-ordered-evidence-fixes` against `aa092f2`. The extractor and synthetic fixtures cover ordered call/result correlation, branch selection and broken ancestry, equivalent in-memory/file input, legacy and incomplete records, context edits, nested and secret-file redaction, Retro exclusion, source integrity, and stable identity/frozen cutoffs. The final Retro fixture rejects both missing and overly broad review markers. `node scripts/check-retro-evidence.mjs`, `npm run typecheck`, `npm run check`, and `git diff --check aa092f2` passed. No live model was called. External files use the latest persisted leaf; redaction covers known patterns, not arbitrary sensitive content.
 
 **Task 03 completion receipt:** Changed `extensions/retro-evidence.mjs`, `extensions/retro-evidence-selection.mjs`, and `scripts/check-retro-evidence.mjs`. Acceptance fixtures cover ordered bounded evidence, request/correction/outcome retention, failure/recovery correlation including ambiguous/reused IDs, serialized size and omissions, guarded single expansion, citation allowlisting, and frozen-source verification. Validation passed: `node scripts/check-retro-evidence.mjs`, `npm run typecheck`, and `npm run check`. Evidence limits use conservative UTF-8 serialized-byte accounting; this is not a token estimate or proof of model-context fit.
 

@@ -7,9 +7,9 @@ export { SELECTION_VERSION, EVIDENCE_BUDGET, selectEvidence, resolveEvidenceRefs
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const SECRET_KEY = /^(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password)$/i;
 const SECRET_FILE = /(?:^|[/\\])(?:\.env(?:\.[^/\\]*)?|[^/\\]*\.(?:pem|key)|id_(?:rsa|dsa|ecdsa|ed25519))$/i;
-const SECRET_FILE_MENTION = /(?:^|[\s"'=])(?:\.env(?:\.[\w.-]+)?|[^\s"'=]+\.(?:pem|key))(?=$|[\s"'])/i;
+const SECRET_FILE_MENTION = /(?:^|[\s"'=;|&])(?:[^\s"']*[\\/])?(?:\.env(?:\.[\w.-]+)?|[^\s"'=\\/]+\.(?:pem|key)|id_(?:rsa|dsa|ecdsa|ed25519))(?=$|[\s"';|&])/i;
 const RETRO_CUSTOM = /^(?:retro-(?:prompt|findings|report|review|plan|implementation)|retro)$/i;
-const RETRO_START = /^(?:# Retrospective(?:\r?\n|$)|# Implement accepted retro items(?:\r?\n|$)|# Plan accepted retro tools(?:\r?\n|$))/;
+const RETRO_START = /^(?:# Implement accepted retro items(?:\r?\n|$)|# Plan accepted retro tools(?:\r?\n|$))/;
 const RETRO_REVIEW_START = "The user invoked `/retro`. Judge how the agent worked in the digest:";
 const MAX_TEXT = 100_000;
 
@@ -44,7 +44,10 @@ function redact(value, key = "") {
 /** @param {unknown} content @param {any} [entry] @param {number|null} [line] @param {any[]} [out] @param {string[]} [warnings] */
 function contentText(content, entry, line, out, warnings) {
   if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
+  if (!Array.isArray(content)) {
+    if (out && warnings) warnGap(out, warnings, entry, line ?? null, "Malformed or unavailable message content", `${entry?.id ?? `line-${line}`}#content`);
+    return "";
+  }
   const text = [];
   for (let i = 0; i < content.length; i++) {
     const block = content[i];
@@ -104,11 +107,12 @@ function normalizeMessage(message, entry, line, out, warnings) {
     const nested = message.nestedCalls;
     const rawText = contentText(message.content, entry, line, out, warnings);
     const safeText = redactText(rawText);
-    out.push(eventDraft(entry, line, "tool-result", `${entry?.id ?? `line-${line}`}#result:${callId ?? "missing-id"}`, {
+    const resultEvent = eventDraft(entry, line, "tool-result", `${entry?.id ?? `line-${line}`}#result:${callId ?? "missing-id"}`, {
       toolCallId: callId, toolName: str(message.toolName), text: safeText,
       redacted: safeText !== rawText, isError: typeof message.isError === "boolean" ? message.isError : null,
-      truncated: rawText.length > MAX_TEXT || (validObject(nested) && nested.complete === false),
-    }));
+      truncated: rawText.length > MAX_TEXT || message.details?.truncation?.truncated === true || (validObject(nested) && nested.complete === false),
+    });
+    out.push(resultEvent);
     if (nested !== undefined && (!validObject(nested) || !Array.isArray(nested.calls))) {
       warnGap(out, warnings, entry, line, "Malformed nested-call metadata", `${entry?.id}#nested-invalid`);
       return;
@@ -125,10 +129,12 @@ function normalizeMessage(message, entry, line, out, warnings) {
         if (!validStatus) warnGap(out, warnings, entry, line, "Unknown nested-call status", `${entry?.id}#nested-status:${i}`);
         const unfinished = item.status === "unfinished" || nested.complete === false || !validStatus;
         const rawNestedArgs = validObject(item.arguments) ? item.arguments : null;
+        const nestedSecretFileAccess = [rawNestedArgs?.path, rawNestedArgs?.file, rawNestedArgs?.command].some((value) => typeof value === "string" && mentionsSecretFile(value));
+        if (nestedSecretFileAccess) resultEvent.secretFileAccess = true;
         const nestedArgsHashInput = rawNestedArgs === null ? "" : JSON.stringify(rawNestedArgs, (key, value) => SECRET_KEY.test(key) ? "[REDACTED]" : typeof value === "string" ? redactText(value) : value);
         const nestedArgsTruncated = nestedArgsHashInput.length > MAX_TEXT;
         const nestedArgs = rawNestedArgs === null || nestedArgsTruncated ? undefined : redact(rawNestedArgs);
-        const nestedError = typeof item.error === "string" ? redactText(item.error) : undefined;
+        const nestedError = typeof item.error === "string" ? (nestedSecretFileAccess ? "[REDACTED SECRET FILE CONTENT]" : redactText(item.error)) : undefined;
         out.push(eventDraft(entry, line, "nested-call", `${entry?.id ?? `line-${line}`}#nested:${i}:${item.id}`, {
           toolCallId: item.id, parentToolCallId: callId, toolName: item.name,
           arguments: nestedArgs,
@@ -293,8 +299,8 @@ function processRecords(records, { header = null, path = null, cwd = null, leafI
     if ((record.type === "custom_message" || record.type === "custom") && typeof record.customType === "string" && RETRO_CUSTOM.test(record.customType)) { retroMode = true; continue; }
     const first = record.events.find(/** @param {any} event */ (event) => event.kind === "user");
     const userText = first?.text ?? "";
-    if (first && (userText.startsWith(RETRO_REVIEW_START) || RETRO_START.test(userText.trimStart()) || userText.trimStart().startsWith("```retro-candidates"))) { retroMode = true; continue; }
-    if (first) retroMode = false;
+    if (first && (record.type === "message" && record.role === "user") && (userText.startsWith(RETRO_REVIEW_START) || RETRO_START.test(userText.trimStart()) || userText.trimStart().startsWith("```retro-candidates"))) { retroMode = true; continue; }
+    if (first && record.type === "message" && record.role === "user") retroMode = false;
     if (retroMode) continue;
     relevant.push(record);
   }
@@ -303,6 +309,7 @@ function processRecords(records, { header = null, path = null, cwd = null, leafI
   /** @type {any[]} */
   const callEvents = [];
   for (const record of relevant) for (const event of record.events) {
+    if (event.kind === "tool-result" && event.secretFileAccess) secretResults.add(event);
     if (event.kind === "tool-call" && event.toolCallId) {
       let state = pendingCalls.get(event.toolCallId);
       if (!state) {

@@ -84,6 +84,14 @@ try {
   const frozen = await frozenPromise;
   assert.ok(!frozen.events.some((event) => event.text?.includes("after frozen cutoff")));
 
+  for (const role of ["user", "toolResult"]) {
+    const malformedContent = extractCurrentBranch([{ type: "message", id: `object-content-${role}`, parentId: null, message: { role, ...(role === "toolResult" ? { toolCallId: "object-content-call", toolName: "read" } : {}), content: { unexpected: "object" } } }]);
+    assert.ok(malformedContent.events.some((event) => event.kind === "gap" && event.text.includes("Malformed or unavailable message content")));
+    assert.ok(malformedContent.snapshot.warnings.some((warning) => warning.includes("Malformed or unavailable message content")));
+  }
+  const truncatedDetails = extractCurrentBranch([{ type: "message", id: "truncated-details", parentId: null, message: { role: "toolResult", toolCallId: "truncated-details-call", toolName: "read", content: [{ type: "text", text: "partial output" }], isError: false, details: { truncation: { truncated: true } } } }]);
+  assert.equal(truncatedDetails.events.find((event) => event.kind === "tool-result").truncated, true);
+
   const noResult = extractCurrentBranch([
     { type: "message", id: "u", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "missing-result", name: "read", arguments: { path: "x" } }] } },
   ]);
@@ -195,6 +203,40 @@ try {
       if (!scenario.some((entry) => entry.id === "overlap-result-2")) assert.ok(result.events.some((event) => event.kind === "gap" && event.text?.includes("ambiguous") && event.toolCallId === "c"));
     }
   }
+  const quotedSecretFile = extractCurrentBranch([
+    { type: "message", id: "quoted-secret-call", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "quoted-secret", name: "bash", arguments: { command: 'cat "/tmp/project/.env"' } }] } },
+    { type: "message", id: "quoted-secret-result", parentId: "quoted-secret-call", message: { role: "toolResult", toolCallId: "quoted-secret", toolName: "bash", content: [{ type: "text", text: "QUOTED_ENV_SECRET=fixture-quoted-env-secret" }], isError: false } },
+  ]);
+  const quotedSecretBundle = selectEvidence(quotedSecretFile.snapshot, quotedSecretFile.events);
+  assert.ok(!JSON.stringify(quotedSecretBundle).includes("fixture-quoted-env-secret"));
+  assert.ok(quotedSecretBundle.events.some((event) => event.text === "[REDACTED SECRET FILE CONTENT]"));
+  const nestedSecretFile = extractCurrentBranch([
+    { type: "message", id: "nested-secret-result", parentId: null, message: { role: "toolResult", toolCallId: "parent-call", toolName: "codemode", content: [{ type: "text", text: "NESTED_ENV_SECRET=fixture-nested-env-secret" }], isError: false, nestedCalls: { complete: true, calls: [{ id: "nested-read", name: "read", arguments: { path: "/tmp/project/.env" }, status: "ok" }] } } },
+  ]);
+  const nestedSecretBundle = selectEvidence(nestedSecretFile.snapshot, nestedSecretFile.events);
+  assert.ok(!JSON.stringify(nestedSecretBundle).includes("fixture-nested-env-secret"));
+  assert.ok(nestedSecretBundle.events.some((event) => event.text === "[REDACTED SECRET FILE CONTENT]"));
+  const separatedSecret = extractCurrentBranch([
+    { type: "message", id: "separator-call", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "separator-read", name: "bash", arguments: { command: "cat /tmp/project/.env; echo done" } }] } },
+    { type: "message", id: "separator-result", parentId: "separator-call", message: { role: "toolResult", toolCallId: "separator-read", toolName: "bash", content: [{ type: "text", text: "FIXTURE_SEPARATOR_SECRET=fixture-separator-secret" }], isError: false } },
+  ]);
+  const separatedBundle = selectEvidence(separatedSecret.snapshot, separatedSecret.events);
+  const separatedEvent = separatedSecret.events.find((event) => event.kind === "tool-result");
+  assert.equal(separatedEvent.redacted, true);
+  assert.ok(!JSON.stringify(separatedSecret.events).includes("fixture-separator-secret"));
+  assert.ok(!JSON.stringify(separatedBundle).includes("fixture-separator-secret"));
+  const nestedErrorSecret = extractCurrentBranch([
+    { type: "message", id: "nested-error", parentId: null, message: { role: "toolResult", toolCallId: "parent-secret", toolName: "codemode", content: [], isError: true, nestedCalls: { complete: true, calls: [{ id: "nested-secret-call", name: "read", arguments: { path: "/tmp/project/.env" }, status: "error", error: "failed reading FIXTURE_NESTED_ERROR_SECRET=fixture-nested-error-secret" }] } } },
+  ]);
+  const nestedErrorBundle = selectEvidence(nestedErrorSecret.snapshot, nestedErrorSecret.events);
+  const nestedErrorEvent = nestedErrorSecret.events.find((event) => event.kind === "nested-call");
+  assert.equal(nestedErrorEvent.redacted, true);
+  assert.equal(nestedErrorEvent.toolCallId, "nested-secret-call");
+  assert.equal(nestedErrorEvent.parentToolCallId, "parent-secret");
+  assert.equal(nestedErrorEvent.isError, true);
+  assert.ok(!JSON.stringify(nestedErrorSecret.events).includes("fixture-nested-error-secret"));
+  assert.ok(!JSON.stringify(nestedErrorBundle).includes("fixture-nested-error-secret"));
+
   const credentialCases = [
     extractCurrentBranch([{ type: "message", id: "user-secret", parentId: null, message: { role: "user", content: "PASSWORD=fixture-user-secret" } }]),
     extractCurrentBranch([{ type: "message", id: "assistant-secret", parentId: null, message: { role: "assistant", content: [{ type: "text", text: "ACCESS_TOKEN=fixture-assistant-secret" }] } }]),
@@ -317,16 +359,21 @@ try {
   assert.equal(beforeAppend.snapshot.fingerprint, afterAppend.snapshot.fingerprint);
   assert.equal(beforeAppend.snapshot.sourceId, afterAppend.snapshot.sourceId);
   assert.notEqual(beforeAppend.snapshot.leafId, afterAppend.snapshot.leafId);
-  const ordinaryDiscussion = extractCurrentBranch([{ type: "message", id: "discussion", parentId: null, message: { role: "user", content: "# Retrospective is a phrase in ordinary discussion" } }, { type: "message", id: "followup", parentId: "discussion", message: { role: "assistant", content: [{ type: "text", text: "Normal follow-up" }] } }]);
-  assert.ok(ordinaryDiscussion.events.some((event) => event.text?.includes("phrase in ordinary discussion")));
-  assert.ok(ordinaryDiscussion.events.some((event) => event.text === "Normal follow-up"));
+  const ordinaryDiscussion = extractCurrentBranch([{ type: "message", id: "discussion", parentId: null, message: { role: "user", content: "# Retrospective\nPlease summarize the offsite decisions." } }, { type: "message", id: "followup", parentId: "discussion", message: { role: "assistant", content: [{ type: "text", text: "Offsite summary answer" }] } }]);
+  assert.ok(ordinaryDiscussion.events.some((event) => event.text?.includes("summarize the offsite decisions")));
+  assert.ok(ordinaryDiscussion.events.some((event) => event.text === "Offsite summary answer"));
   const retroReview = extractCurrentBranch([
-    { type: "message", id: "r", parentId: null, message: { role: "user", content: "# Retrospective\nReview this session" } },
-    { type: "message", id: "ra", parentId: "r", message: { role: "assistant", content: [{ type: "text", text: "Retro-only answer" }] } },
-    { type: "message", id: "normal", parentId: "ra", message: { role: "user", content: "New normal work" } },
+    { type: "message", id: "r", parentId: null, message: { role: "user", content: "The user invoked `/retro`. Please fix the duplicate UI banner." } },
+    { type: "message", id: "ra", parentId: "r", message: { role: "assistant", content: [{ type: "text", text: "I will fix the duplicate UI banner." }] } },
+    { type: "message", id: "marker", parentId: "ra", message: { role: "user", content: "The user invoked `/retro`. Judge how the agent worked in the digest:\n# Retrospective\nReview this session" } },
+    { type: "message", id: "retro-answer", parentId: "marker", message: { role: "assistant", content: [{ type: "text", text: "Retro-only answer" }] } },
+    { type: "message", id: "normal", parentId: "retro-answer", message: { role: "user", content: "New normal work" } },
   ]);
-  assert.ok(!retroReview.events.some((event) => event.text === "Retro-only answer"));
-  assert.ok(retroReview.events.some((event) => event.text === "New normal work"));
+  assert.deepEqual(retroReview.events.map(({ entryId, text }) => [entryId, text]), [
+    ["r", "The user invoked `/retro`. Please fix the duplicate UI banner."],
+    ["ra", "I will fix the duplicate UI banner."],
+    ["normal", "New normal work"],
+  ]);
   const retroImplementation = extractCurrentBranch([
     { type: "message", id: "plan", parentId: null, message: { role: "user", content: "# Implement accepted retro items\nApply the approved plan" } },
     { type: "message", id: "plan-answer", parentId: "plan", message: { role: "assistant", content: [{ type: "text", text: "Retro implementation output" }] } },
@@ -334,6 +381,15 @@ try {
   ]);
   assert.ok(!retroImplementation.events.some((event) => event.text === "Retro implementation output"));
   assert.ok(retroImplementation.events.some((event) => event.text === "Continue normal task"));
+  const retroWithExtensionMessage = extractCurrentBranch([
+    { type: "message", id: "retro-start", parentId: null, message: { role: "user", content: "# Implement accepted retro items\nApply the approved plan" } },
+    { type: "message", id: "retro-work", parentId: "retro-start", message: { role: "assistant", content: [{ type: "text", text: "Retro implementation output" }] } },
+    { type: "custom_message", id: "other-extension", parentId: "retro-work", customType: "other-extension-notice", content: "Unrelated extension message" },
+    { type: "message", id: "retro-answer", parentId: "other-extension", message: { role: "assistant", content: [{ type: "text", text: "Retro implementation answer" }] } },
+    { type: "message", id: "normal-again", parentId: "retro-answer", message: { role: "user", content: "New normal work" } },
+  ]);
+  assert.ok(!retroWithExtensionMessage.events.some((event) => event.text === "Retro implementation output" || event.text === "Retro implementation answer"));
+  assert.ok(retroWithExtensionMessage.events.some((event) => event.text === "New normal work"));
 
   const legacyFile = join(temp, "legacy.jsonl");
   writeFileSync(legacyFile, [JSON.stringify({ type: "message", message: { role: "user", content: "legacy one" } }), "{broken", JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "unknown" }, { type: "text", text: "legacy two" }] } })].join("\n"));

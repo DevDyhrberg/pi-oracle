@@ -170,7 +170,8 @@ export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()
 				judge: evaluation.judge, citationRefs: source.citationRefs, expansionRefs: source.expansionRefs,
 				rubricVersion: RUBRIC_VERSION, rubricHash: RUBRIC_HASH, promptVersion: PROMPT_VERSION,
 			});
-			if (evaluation.selectionVersion !== SELECTION_VERSION) throw new Error(`selectionVersion ${evaluation.selectionVersion} is not supported`);
+			if (!["2", SELECTION_VERSION].includes(evaluation.selectionVersion)) throw new Error(`selectionVersion ${evaluation.selectionVersion} is not supported`);
+			// Older selections remain readable, but exact-version cache matching prevents their reuse for new scoring.
 		} catch (error) {
 			throw new Error(`Unsupported or invalid stored evaluation: ${error instanceof Error ? error.message : String(error)}`);
 		}

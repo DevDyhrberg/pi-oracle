@@ -1,10 +1,10 @@
-# Oracle
+# pi-oracle
 
-**Session retrospectives for [Pi](https://pi.dev).** Oracle adds `/retro` to help you spot where coding-agent sessions got stuck, where you had to repeat yourself, and what you could change before the next session.
+**Session retrospectives for [Pi](https://pi.dev).** `pi-oracle` adds `/retro` to help you spot where coding-agent sessions got stuck, where you had to repeat yourself, and what you could change before the next session.
 
 ## Quick start
 
-Install Oracle from a terminal where `pi` is available:
+Install the extension from a terminal where `pi` is available:
 
 ```sh
 pi install git:github.com/DevDyhrberg/oracle-pi
@@ -18,7 +18,7 @@ Open Pi in the same directory where you ran the sessions you want to review, wit
 
 Pick one session for a closer look, or review up to ten recent sessions to look for recurring problems. Oracle sends selected excerpts to your configured model provider; see [Session data](#session-data) before reviewing sensitive work.
 
-Already cloned Oracle? Run `pi install .` from its root instead. If you're switching from a local install to GitHub, use `pi list` to find the old source and `pi remove <old-source>` to unregister it after the GitHub install succeeds. This doesn't delete your checkout. If the GitHub repository is private, Git needs access from the terminal where you install it.
+Already cloned the repo? Run `pi install .` from its root instead. If you're switching from a local install to GitHub, use `pi list` to find the old source and `pi remove <old-source>` to unregister it after the GitHub install succeeds. This doesn't delete your checkout. If the GitHub repository is private, Git needs access from the terminal where you install it.
 
 ## How `/retro` works
 

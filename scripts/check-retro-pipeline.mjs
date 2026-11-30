@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
 import { RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "../extensions/retro-review.mjs";
@@ -19,6 +20,19 @@ const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = join(temp, "agent");
 
 const record = (id, parentId, role, content) => ({ type: "message", id, parentId, timestamp: new Date().toISOString(), message: { role, content } });
+function fileBytes(root) {
+	const result = new Map();
+	function visit(directory) {
+		let entries; try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return; }
+		for (const entry of entries) {
+			const path = join(directory, entry.name);
+			if (entry.isDirectory()) visit(path);
+			else if (entry.isFile()) result.set(relative(root, path), readFileSync(path).toString("hex"));
+		}
+	}
+	visit(root);
+	return result;
+}
 function fixture(path, suffix, large = false) {
 	const entries = [{ type: "session", version: 3, id: "session-fixture", timestamp: "2025-01-01T00:00:00.000Z", cwd: temp }];
 	let parentId = null;
@@ -59,6 +73,12 @@ async function scenario(name, opts = {}) {
 	if (opts.mixedFailures) writeFileSync(join(cwd, "invalid.jsonl"), "{not valid json}\n{also invalid}\n");
 	let listCalls = 0;
 	SessionManager.list = async () => { listCalls++; if (opts.metadataFailure) throw new Error("metadata unavailable"); return listed.map((path, i) => ({ path, id: `session-${i}`, cwd, name: opts.metadataNameMissing ? undefined : `Fixture ${i}`.repeat(100), firstMessage: `fixture ${i}`.repeat(100), messageCount: 5, modified: new Date(2025, 0, 1) })); };
+	if (opts.packageSkill) {
+		const packageDir = join(temp, `${name}-resource`), actualDir = opts.packageSymlink ? join(temp, `${name}-resource-target`) : packageDir;
+		mkdirSync(actualDir, { recursive: true }); opts.packagePath = join(packageDir, "SKILL.md"); writeFileSync(join(actualDir, "SKILL.md"), "Packaged guidance is read-only.");
+		if (opts.packageSymlink) symlinkSync(actualDir, packageDir, "dir");
+		opts.packageRoot = packageDir;
+	}
 	const loaded = await loadExtensions([join(root, "extensions/retro.ts")], root);
 	assert.deepEqual(loaded.errors, []);
 	const extension = loaded.extensions[0];
@@ -79,7 +99,7 @@ async function scenario(name, opts = {}) {
 			record("live-leaf", "live-root", "assistant", [{ type: "text", text: "LIVE-ONLY outcome" }]),
 		];
 	const ctx = {
-		cwd, mode: opts.mode ?? "tui", hasUI: true, isIdle: () => true, abort() {}, waitForIdle: async () => {},
+		cwd, mode: opts.mode ?? "tui", hasUI: true, isIdle: () => true, abort() {}, waitForIdle: async () => {}, getSystemPromptOptions: () => ({ skills: opts.packagePath ? [{ name: "Shared skill", description: "A packaged known resource", filePath: opts.packagePath, sourceInfo: { path: opts.packagePath, scope: "project", origin: "package", source: "fixture-package", baseDir: opts.packageRoot } }] : [], contextFiles: [] }),
 		model: { provider: "test-provider", id: "test-model", maxTokens: 8000, contextWindow: opts.smallContext ? 100 : opts.largeFailure ? 64_000 : 32_000 },
 		modelRegistry: {
 			hasConfiguredAuth: () => authAvailable,
@@ -147,6 +167,8 @@ async function scenario(name, opts = {}) {
 				return new Promise((resolve) => {
 					if (title === "Retro scoring in progress" && opts.midCancel) setTimeout(() => resolve("Cancel scoring"), 0);
 					if (title === "Retro candidate synthesis in progress" && opts.cancelSynthesis) setTimeout(() => resolve("Cancel scoring"), 0);
+						if (title === "Inspect existing guidance target") return resolve(opts.selectPackagedSkill ? choices.find((choice) => choice.includes("repo/package:fixture-package")) : opts.selectExistingSkill ? choices[0] : choices.at(-1));
+						if (title.startsWith("Guidance inspected:")) return resolve(opts.manualReview ? choices[1] : choices[0]);
 					if (title.startsWith("Choose action:") && (opts.action === "inspect-skip" || opts.action === "inspect-cancel")) return resolve(actionSelections++ === 0 ? "Inspect cited evidence" : "Skip");
 					if (title.startsWith("Choose action:") && opts.action === "cancel-action") return resolve(undefined);
 					if (title.startsWith("Choose action:") && opts.action) {
@@ -210,7 +232,10 @@ async function scenario(name, opts = {}) {
 	const savedRoot = process.env.PI_CODING_AGENT_DIR;
 	const scenarioAgentDir = join(temp, `${name}-agent`);
 	if (opts.saveFailure) symlinkSync(cwd, scenarioAgentDir);
+	if (opts.selectExistingSkill) { mkdirSync(join(cwd, ".pi", "skills", "existing-guide"), { recursive: true }); writeFileSync(join(cwd, ".pi", "skills", "existing-guide", "SKILL.md"), opts.redactedSecondary ? "s".repeat(32 * 1024 - 1) : "Current existing skill."); }
+	if (opts.redactedSecondary) writeFileSync(join(cwd, "AGENTS.md"), "password=secondary-secret");
 	process.env.PI_CODING_AGENT_DIR = scenarioAgentDir;
+	const projectBefore = fileBytes(cwd), agentBefore = fileBytes(scenarioAgentDir);
 	const lifecycle = (event) => extension.handlers.get(event) ?? [];
 	let commandPromise;
 	const originalSetTimeout = globalThis.setTimeout;
@@ -236,6 +261,10 @@ async function scenario(name, opts = {}) {
 			authAvailable = true;
 			await command.handler(opts.partial || opts.deduplicate ? "" : selected, ctx);
 		}
+		if (!opts.mutateSource) assert.deepEqual(fileBytes(cwd), projectBefore, "Retro inspection and review leave all project artifact bytes unchanged");
+		const agentAfter = fileBytes(scenarioAgentDir);
+		for (const [path, bytes] of agentBefore) assert.equal(agentAfter.get(path), bytes, "pre-existing agent files remain unchanged");
+		if (!opts.saveFailure) assert.ok([...agentAfter.keys()].every((path) => agentBefore.has(path) || (path.startsWith("retro/") && path.endsWith("report.json"))), "new global files are limited to private run reports");
 	} finally { globalThis.setTimeout = originalSetTimeout; process.env.PI_CODING_AGENT_DIR = savedRoot; }
 	return { cwd, primary, calls, notices, messages, statuses, extension, runtime, ctx, liveBranch, listedCount: listCalls, selectorCalls, lifecycle, releaseModel, expandedRef: opts.expandedRef, agentDirectory: scenarioAgentDir, sessionId: ctx.sessionManager.getSessionId(), opts };
 }
@@ -372,23 +401,64 @@ try {
 	assert.equal(scoreOnly.calls.length, 2, "one evaluation request and one synthesis request for the selected source");
 	assert.ok(scoreOnly.messages[0].content.includes("Scored report") && scoreOnly.messages[0].content.includes("poor"));
 	assert.ok(scoreOnly.messages[0].content.includes("Observed recurrence: 1 sessions / 1 verified families (isolated)"));
-	assert.ok(scoreOnly.opts.implementationPrompt.includes("Tool plan"));
+	assert.equal(scoreOnly.opts.implementationPrompt, undefined, "inspection stops before plan drafting or implementation");
 	assert.equal(scoreOnly.opts.globalConfirmCalled, undefined);
 	const scoreOnlyReport = reports.listRunReports(scoreOnly.cwd, { agentDirectory: scoreOnly.agentDirectory }).reports[0];
 	assert.equal(scoreOnlyReport.candidates.length, 1);
-	assert.deepEqual(scoreOnlyReport.decisions, [{ candidateId: "missed-trigger", decision: "accepted" }]);
+	assert.deepEqual(scoreOnlyReport.decisions, [{ candidateId: "missed-trigger", decision: "skipped" }]);
+	assert.ok(scoreOnlyReport.guidance.some((item) => item.target && item.missing && item.path.endsWith("missed-trigger.md")), "missing plan target and exact destination are captured before handoff");
 	const ruleToolBoundaries = await scenario("rule-tool-boundaries", { failed: true, action: "Rule" });
-	assert.ok(ruleToolBoundaries.opts.implementationPrompt, "rule implementation can proceed after passing tool-boundary checks");
+	assert.equal(ruleToolBoundaries.opts.implementationPrompt, undefined, "post-inspection route never starts implementation");
 	const skillToolBoundaries = await scenario("skill-tool-boundaries", { failed: true, action: "Skill" });
-	assert.ok(skillToolBoundaries.opts.implementationPrompt, "skill implementation can proceed after passing tool-boundary checks");
+	assert.equal(skillToolBoundaries.opts.implementationPrompt, undefined, "post-inspection route never starts implementation");
+	const existingSkill = await scenario("existing-skill-target", { failed: true, action: "Skill", selectExistingSkill: true });
+	assert.equal(existingSkill.opts.implementationPrompt, undefined, "inspection handoff does not invoke the writer");
+	const inspectedReport = reports.listRunReports(existingSkill.cwd, { agentDirectory: existingSkill.agentDirectory }).reports[0];
+	assert.ok(inspectedReport.guidance.length > 0 && inspectedReport.guidance.every((item) => item.provenance === "current-inspection"), "current guidance is persisted separately from historical evidence");
+	assert.ok(inspectedReport.guidance.every((item) => item.content.length <= 32 * 1024), "inspection content is bounded");
+	assert.equal(inspectedReport.evaluations[0].dimensions.find((item) => item.id === "instruction_compliance").score, null, "today's guidance inspection does not convert unknown past instructions into historical failure");
+	assert.equal(inspectedReport.proposals.length, 0, "Task 09 inspection does not draft proposals");
+	assert.ok(inspectedReport.guidance.some((item) => item.target && item.path === join(existingSkill.cwd, ".pi", "skills", "existing-guide", "SKILL.md") && item.hash && item.sourceBytes === Buffer.byteLength("Current existing skill.")), "exact existing target, source-byte hash, and content are captured");
+	assert.deepEqual(new Set(inspectedReport.guidance.map((item) => item.path)), new Set([join(existingSkill.cwd, "AGENTS.md"), join(existingSkill.cwd, ".pi", "skills", "existing-guide", "SKILL.md")]), "only selected guidance files are captured");
+	const packagedSkill = await scenario("packaged-inspection-only", { failed: true, action: "Skill", packageSkill: true, selectPackagedSkill: true });
+	const packagedReport = reports.listRunReports(packagedSkill.cwd, { agentDirectory: packagedSkill.agentDirectory }).reports[0];
+	const packagedTarget = packagedReport.guidance.find((item) => item.target);
+	assert.equal(packagedTarget.path, packagedSkill.opts.packagePath);
+	assert.equal(packagedTarget.scope, "repo");
+	assert.equal(packagedTarget.origin, "package:fixture-package");
+	assert.equal(packagedTarget.writable, false);
+	assert.equal(packagedTarget.hash, createHash("sha256").update("Packaged guidance is read-only.").digest("hex"));
+	assert.equal(readFileSync(packagedSkill.opts.packagePath, "utf8"), "Packaged guidance is read-only.", "inspection leaves packaged resource bytes unchanged");
+	assert.ok(packagedSkill.notices.some((item) => item.text.includes("manual review required") && item.text.includes("No implementation was started")));
+	const symlinkedSkill = await scenario("symlinked-inspection-only", { failed: true, action: "Skill", packageSkill: true, packageSymlink: true, selectPackagedSkill: true });
+	const symlinkReport = reports.listRunReports(symlinkedSkill.cwd, { agentDirectory: symlinkedSkill.agentDirectory }).reports[0];
+	const symlinkTarget = symlinkReport.guidance.find((item) => item.target);
+	assert.equal(symlinkTarget.path, realpathSync(symlinkedSkill.opts.packagePath));
+	assert.equal(symlinkTarget.originalPath, symlinkedSkill.opts.packagePath);
+	assert.equal(symlinkTarget.writable, false);
+	assert.equal(readFileSync(symlinkTarget.path, "utf8"), "Packaged guidance is read-only.");
+	assert.equal(symlinkedSkill.opts.implementationPrompt, undefined);
+	const redactedSecondary = await scenario("redacted-secondary-pipeline", { failed: true, action: "Skill", selectExistingSkill: true, redactedSecondary: true });
+	const redactedReport = reports.listRunReports(redactedSecondary.cwd, { agentDirectory: redactedSecondary.agentDirectory }).reports[0];
+	const redactedSkill = redactedReport.guidance.find((item) => item.target);
+	const redactedRule = redactedReport.guidance.find((item) => item.path.endsWith("AGENTS.md"));
+	assert.equal(redactedSkill.candidateId, "missed-trigger");
+	assert.equal(Buffer.byteLength(redactedSkill.content), 32 * 1024 - 1);
+	assert.equal(redactedRule.redacted, true);
+	assert.equal(redactedRule.content, "", "one-byte remainder persists redaction metadata without exceeding the byte cap");
+	assert.equal(redactedRule.candidateId, "missed-trigger");
+	const redactedRoundTrip = reports.readRunReport(redactedSecondary.cwd, redactedReport.runId, { agentDirectory: redactedSecondary.agentDirectory }).report;
+	assert.equal(redactedRoundTrip.guidance.find((item) => item.path.endsWith("AGENTS.md")).redacted, true);
+	assert.ok(redactedRoundTrip.guidance.filter((item) => item.candidateId === "missed-trigger").reduce((sum, item) => sum + Buffer.byteLength(item.content), 0) <= 32 * 1024);
+	assert.equal(redactedSecondary.opts.implementationPrompt, undefined);
 	const checkToolBoundaries = await scenario("check-tool-boundaries", { failed: true, action: "Check" });
-	assert.ok(checkToolBoundaries.opts.implementationPrompt, "check implementation can proceed with only repo-scoped writes and inspection");
+	assert.equal(checkToolBoundaries.opts.implementationPrompt, undefined, "check inspection does not start implementation");
 	const shutdownAction = await scenario("shutdown-action-dialog", { failed: true, action: "Rule", shutdownActionDialog: true });
 	assert.equal(shutdownAction.opts.implementationPrompt, undefined, "shutdown during an action dialog prevents implementation");
 	const changedAfterSave = await scenario("changed-after-decision-save", { failed: true, action: "Rule", changeAfterDecisionSave: true });
 	assert.equal(changedAfterSave.opts.implementationPrompt, undefined, "session change observed after decision persistence prevents implementation");
 	const decisionReport = reports.listRunReports(changedAfterSave.cwd, { agentDirectory: changedAfterSave.agentDirectory }).reports[0];
-	assert.deepEqual(decisionReport.decisions, [{ candidateId: "missed-trigger", decision: "accepted" }]);
+	assert.ok(decisionReport.decisions.every((item) => item.decision !== "accepted"), "session change during inspection cannot accept implementation");
 	const emptyFindings = await scenario("empty-findings");
 	assert.equal(emptyFindings.calls.length, 1, "passing/null dimensions do not trigger synthesis");
 	assert.ok(emptyFindings.messages[0].content.includes("No provenance-valid candidates"));
@@ -399,6 +469,17 @@ try {
 	const actionCancelled = await scenario("cancel-action", { failed: true, action: "cancel-action" });
 	const cancelledReport = reports.listRunReports(actionCancelled.cwd, { agentDirectory: actionCancelled.agentDirectory }).reports[0];
 	assert.deepEqual(cancelledReport.decisions, [{ candidateId: "missed-trigger", decision: "cancelled" }]);
+	const manualReview = await scenario("guidance-manual-review", { failed: true, action: "Rule", manualReview: true });
+	assert.equal(manualReview.opts.implementationPrompt, undefined);
+	assert.ok(manualReview.notices.some((item) => item.text.includes("Manual review") && item.text.includes("No implementation was started")));
+	const manualReport = reports.listRunReports(manualReview.cwd, { agentDirectory: manualReview.agentDirectory }).reports[0];
+	assert.ok(manualReport.warnings.some((warning) => warning.includes("user selected manual review")));
+	const globalApproved = await scenario("global-inspection", { failed: true, action: "Rule", scope: "Global (may overwrite existing global files)", globalApproved: true });
+	assert.equal(globalApproved.opts.globalConfirmCalled, true);
+	assert.equal(globalApproved.opts.implementationPrompt, undefined);
+	const globalInspection = reports.listRunReports(globalApproved.cwd, { agentDirectory: globalApproved.agentDirectory }).reports[0].guidance.find((item) => item.target);
+	assert.equal(globalInspection.scope, "global", "approved global scope is retained exactly in the inspected target");
+	assert.equal(globalInspection.scopeApproved, true, "explicit global approval is persisted with the selected target");
 	const globalDeclined = await scenario("global-declined", { failed: true, action: "Rule", scope: "Global (may overwrite existing global files)", globalApproved: false });
 	assert.equal(globalDeclined.opts.globalConfirmCalled, true, "global scope requires an explicit approval prompt");
 	assert.equal(globalDeclined.opts.implementationPrompt, undefined, "declined global approval cannot start implementation");

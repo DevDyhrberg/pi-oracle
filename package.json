@@ -15,7 +15,7 @@
 		]
 	},
 	"scripts": {
-		"check": "node scripts/check-retro-parse.mjs && node scripts/check-extension-load.mjs && node scripts/check-retro-evidence.mjs && node scripts/check-retro-review.mjs && node scripts/check-retro-store.mjs && node scripts/check-retro-model.mjs",
+		"check": "node scripts/check-retro-parse.mjs && node scripts/check-extension-load.mjs && node scripts/check-retro-evidence.mjs && node scripts/check-retro-review.mjs && node scripts/check-retro-store.mjs && node scripts/check-retro-model.mjs && node scripts/check-retro-proposals.mjs",
 		"typecheck": "tsc --noEmit --allowJs --checkJs --target ES2022 --module preserve --moduleResolution bundler --types node extensions/retro.ts extensions/retro-evidence.mjs extensions/retro-review.mjs extensions/retro-store.mjs extensions/retro-model.ts scripts/check-retro-review-types.ts"
 	},
 	"peerDependencies": {

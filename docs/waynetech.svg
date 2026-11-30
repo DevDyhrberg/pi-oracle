@@ -4,6 +4,10 @@
     <pattern id="scanlines" width="4" height="4" patternUnits="userSpaceOnUse">
       <path d="M0 0h4v1H0z" fill="#ffc66c" opacity=".06"/>
     </pattern>
+    <radialGradient id="scanline-fade">
+      <stop offset=".3" stop-color="#16130e" stop-opacity="0"/>
+      <stop offset="1" stop-color="#16130e" stop-opacity=".6"/>
+    </radialGradient>
     <linearGradient id="mark-face" x2="0%" y2="100%">
       <stop stop-color="#ffda8a"/>
       <stop offset="1" stop-color="#df9238"/>
@@ -13,6 +17,7 @@
 
   <rect x="1" y="1" width="798" height="194" rx="10" fill="#16130e" stroke="#6f532b" stroke-width="2"/>
   <rect x="2" y="2" width="796" height="192" rx="9" fill="url(#scanlines)"/>
+  <rect x="2" y="2" width="796" height="192" rx="9" fill="url(#scanline-fade)"/>
   <path d="M44 54V38h16m96 0h16v16m0 88v16h-16m-96 0H44v-16M222 76h534" fill="none" stroke="#6f532b" stroke-width="2"/>
 
   <!-- Pixel W with a stepped extrusion. -->
@@ -24,7 +29,7 @@
 
   <g font-family="ui-monospace, Menlo, Consolas, monospace">
     <text x="222" y="62" fill="#ffc66c" font-size="14" font-weight="700" letter-spacing="3">WAYNETECH</text>
-    <text x="756" y="62" text-anchor="end" fill="#b8945c" font-size="13" letter-spacing="2">MODULE 01</text>
+    <text x="756" y="62" text-anchor="end" fill="#b8945c" font-size="13" letter-spacing="2">01 / SESSION REVIEW</text>
     <text x="222" y="119" fill="#ffebb9" font-size="34" font-weight="700" letter-spacing="1">ORACLE</text>
     <text x="222" y="153" fill="#ffc66c" font-size="18">&gt; /retro</text>
   </g>

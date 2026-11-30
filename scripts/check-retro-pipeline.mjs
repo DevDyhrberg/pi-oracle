@@ -46,10 +46,16 @@ function evaluationFor(bundle, failed = false, largeFailure = false) {
 async function scenario(name, opts = {}) {
 	const cwd = join(temp, name); mkdirSync(cwd, { recursive: true });
 	const primary = join(cwd, "session.jsonl"); fixture(primary, name, opts.expansion);
+	if (opts.legacy) writeFileSync(primary, `${JSON.stringify({ type: "session", version: 1, id: "legacy-session", cwd })}\n${JSON.stringify({ type: "message", message: { role: "user", content: "legacy request evidence" } })}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "legacy outcome evidence" }] } })}\n`);
+	if (opts.invalidOnly) writeFileSync(primary, "{not valid json}\n{also invalid}\n");
+	if (opts.nullContent) writeFileSync(primary, `${JSON.stringify({ type: "session", version: 3, id: "null-content", cwd })}\n${JSON.stringify({ type: "message", id: "null-user", parentId: null, message: { role: "user", content: null } })}\n`);
+	if (opts.partialDamage) writeFileSync(primary, `${readFileSync(primary, "utf8")}{partially damaged json\n${JSON.stringify(record("usable-after-gap", "partial-2", "assistant", [{ type: "text", text: "usable evidence after malformed record" }]))}\n`);
 	const alias = join(cwd, "alias.jsonl"); if (!existsSync(alias)) symlinkSync(primary, alias);
 	const selected = opts.relative ? "alias.jsonl" : opts.alias ? alias : primary;
-	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial ? [join(cwd, "second.jsonl")] : [])];
-	if (opts.partial) fixture(listed.at(-1), "second", false);
+	const secondPath = join(cwd, "second.jsonl");
+	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial || opts.pick || opts.mixedFailures ? [secondPath] : []), ...(opts.mixedFailures ? [join(cwd, "missing.jsonl"), join(cwd, "invalid.jsonl")] : [])];
+	if (opts.partial || opts.pick || opts.mixedFailures) fixture(secondPath, "second", false);
+	if (opts.mixedFailures) writeFileSync(join(cwd, "invalid.jsonl"), "{not valid json}\n{also invalid}\n");
 	let listCalls = 0;
 	SessionManager.list = async () => { listCalls++; if (opts.metadataFailure) throw new Error("metadata unavailable"); return listed.map((path, i) => ({ path, id: `session-${i}`, cwd, name: opts.metadataNameMissing ? undefined : `Fixture ${i}`.repeat(100), firstMessage: `fixture ${i}`.repeat(100), messageCount: 5, modified: new Date(2025, 0, 1) })); };
 	const loaded = await loadExtensions([join(root, "extensions/retro.ts")], root);
@@ -57,6 +63,7 @@ async function scenario(name, opts = {}) {
 	const extension = loaded.extensions[0];
 	const command = extension.commands.get("retro");
 	const calls = [], notices = [], messages = [], statuses = [];
+	let selectorCalls = 0;
 	let actionSelections = 0;
 	let releaseModel;
 	let authAvailable = !opts.missingAuth;
@@ -123,14 +130,15 @@ async function scenario(name, opts = {}) {
 			},
 		},
 		sessionManager: {
-			getBranch: () => liveBranch, getLeafId: () => "live-leaf", getSessionFile: () => opts.missingCurrentFile ? join(cwd, "allocated-not-yet-created.jsonl") : opts.expansion && !opts.liveExpansion ? undefined : primary,
+			getBranch: () => liveBranch, getLeafId: () => "live-leaf", getSessionFile: () => opts.missingCurrentFile ? join(cwd, "allocated-not-yet-created.jsonl") : opts.invalidOnly || opts.nullContent || opts.legacy || opts.partialDamage || (opts.expansion && !opts.liveExpansion) ? undefined : primary,
 			getSessionId: () => "session-fixture", getCwd: () => cwd, getSessionName: () => "Live session",
 		},
 		ui: {
 			notify: (text, level) => notices.push({ text, level }), setStatus: (_key, value) => statuses.push(value), setEditorText() {},
 			select: (title, choices, uiOptions) => {
-				if (title === "What should /retro review?") return Promise.resolve(choices[0]);
-				if (title === "Select a session (/resume list for this repo)") return Promise.resolve(choices[0]);
+				if (title === "Retro scoring in progress") opts.progressSignal = uiOptions.signal;
+				if (title === "What should /retro review?") { selectorCalls++; return Promise.resolve(opts.pick ? choices[1] : choices[0]); }
+				if (title === "Select a session (/resume list for this repo)") { selectorCalls++; return Promise.resolve(opts.pick ? choices.at(-1) : choices[0]); }
 				if (dialogChoice) return dialogChoice;
 				return new Promise((resolve) => {
 					if (title === "Retro scoring in progress" && opts.midCancel) setTimeout(() => resolve("Cancel scoring"), 0);
@@ -183,7 +191,7 @@ async function scenario(name, opts = {}) {
 	const originalSetTimeout = globalThis.setTimeout;
 	if (opts.timeout) globalThis.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, ms === 120_000 ? 1 : ms, ...args);
 	try {
-		commandPromise = command.handler(opts.partial || opts.deduplicate ? "" : selected, ctx);
+		commandPromise = command.handler(opts.partial || opts.deduplicate || opts.pick || opts.mixedFailures ? "" : selected, ctx);
 		if (opts.replaceDuringRequest || opts.forkDuringRequest || opts.shutdownDuringRequest || opts.shutdownSynthesis) {
 			const expectedCalls = opts.shutdownSynthesis ? 2 : 1;
 			for (let i = 0; i < 100 && calls.length < expectedCalls; i++) await new Promise((resolve) => originalSetTimeout(resolve, 2));
@@ -204,11 +212,15 @@ async function scenario(name, opts = {}) {
 			await command.handler(opts.partial || opts.deduplicate ? "" : selected, ctx);
 		}
 	} finally { globalThis.setTimeout = originalSetTimeout; process.env.PI_CODING_AGENT_DIR = savedRoot; }
-	return { cwd, primary, calls, notices, messages, statuses, extension, runtime, ctx, liveBranch, listedCount: listCalls, lifecycle, releaseModel, expandedRef: opts.expandedRef, agentDirectory: scenarioAgentDir, sessionId: ctx.sessionManager.getSessionId(), opts };
+	return { cwd, primary, calls, notices, messages, statuses, extension, runtime, ctx, liveBranch, listedCount: listCalls, selectorCalls, lifecycle, releaseModel, expandedRef: opts.expandedRef, agentDirectory: scenarioAgentDir, sessionId: ctx.sessionManager.getSessionId(), opts };
 }
 
 try {
 	// Canonical alias identifies the live file; the live branch, not its divergent persisted branch, is scored.
+	const rpcUnsupported = await scenario("rpc-unsupported", { mode: "rpc" });
+	assert.equal(rpcUnsupported.calls.length, 0, "RPC is rejected before judge calls");
+	assert.equal(rpcUnsupported.selectorCalls, 0, "RPC is rejected before opening selectors");
+	assert.ok(rpcUnsupported.notices.some((item) => item.text.includes("unsupported in rpc mode") && item.text.includes("no session data was sent")));
 	const live = await scenario("live-alias", { alias: true, relative: true });
 	assert.equal(live.calls.length, 1);
 	assert.ok(live.calls[0].context.messages[0].content.includes("LIVE-ONLY"));
@@ -217,6 +229,7 @@ try {
 	assert.ok(live.messages[0].content.includes("Score-only report"));
 	assert.ok(live.messages[0].content.includes("Historical instruction context unavailable"));
 	assert.ok(live.statuses.at(-1) === undefined);
+	assert.equal(live.opts.progressSignal.aborted, true, "successful completion programmatically closes the progress dialog");
 
 	// Escape/dialog failure, active-request cancellation, shutdown and replacement all clean up safely.
 	for (const opts of [{ cancel: true }, { dialogError: true }]) {
@@ -224,8 +237,9 @@ try {
 		assert.equal(stopped.calls.length, 0);
 		assert.ok(stopped.statuses.includes(undefined));
 	}
-	const midCancelled = await scenario("mid-cancel", { holdRequest: true, midCancel: true });
+	const midCancelled = await scenario("mid-cancel", { holdRequest: true, midCancel: true, mode: "tui" });
 	assert.equal(midCancelled.calls.length, 1);
+	assert.equal(midCancelled.opts.progressSignal.aborted, true, "completion/cancellation closes its own progress dialog");
 	assert.equal(midCancelled.messages.length, 1);
 	assert.ok(midCancelled.messages[0].content.includes("Score-only report (cancelled)"));
 	assert.ok(midCancelled.messages[0].content.includes("No sessions scored"));
@@ -267,6 +281,27 @@ try {
 	const partial = await scenario("partial-batch", { partial: true, failSecond: true });
 	assert.ok(partial.messages[0].content.includes("1 scored"));
 	assert.ok(partial.messages[0].content.includes("1 session errors"));
+	const mixedInputFailures = await scenario("mixed-input-failures", { mixedFailures: true });
+	assert.equal(mixedInputFailures.calls.length, 2, "only valid sources in a mixed batch reach the judge");
+	assert.ok(mixedInputFailures.messages[0].content.includes("2 scored") && mixedInputFailures.messages[0].content.includes("2 session errors"));
+	const mixedReport = reports.listRunReports(mixedInputFailures.cwd, { agentDirectory: mixedInputFailures.agentDirectory }).reports[0];
+	assert.equal(mixedReport.scoringErrors.filter((item) => item.code === "invalid-source").length, 2, "missing and wholly malformed sources count as failures");
+	const whollyInvalid = await scenario("wholly-invalid", { invalidOnly: true });
+	assert.equal(whollyInvalid.calls.length, 0, "wholly invalid selected files are rejected before inference");
+	assert.ok(whollyInvalid.messages[0].content.includes("0 scored") && whollyInvalid.messages[0].content.includes("1 session errors"));
+	const nullContent = await scenario("null-content", { nullContent: true });
+	assert.equal(nullContent.calls.length, 0, "a user-only record with null content is not scoreable");
+	assert.ok(nullContent.messages[0].content.includes("0 scored") && nullContent.messages[0].content.includes("1 session errors"));
+	const partialDamage = await scenario("partial-damage", { partialDamage: true });
+	assert.equal(partialDamage.calls.length, 1, "partially damaged files with usable evidence remain scoreable");
+	assert.ok(partialDamage.calls[0].context.messages[0].content.includes("usable evidence after malformed record"));
+	const picked = await scenario("session-picker", { pick: true });
+	assert.equal(picked.selectorCalls, 2, "picker mode opens both mode and session selectors");
+	assert.equal(picked.calls.length, 1);
+	assert.ok(picked.calls[0].context.messages[0].content.includes("second evidence"), "picked session, not latest session, is scored");
+	const legacy = await scenario("legacy-evidence", { legacy: true });
+	assert.equal(legacy.calls.length, 1, "supported header/entry legacy evidence remains scoreable");
+	assert.ok(legacy.calls[0].context.messages[0].content.includes("legacy request evidence"));
 
 	// Missing/allocated current-file and stale optional metadata do not block valid external sources.
 	for (const opts of [{ missingCurrentFile: true }, { metadataFailure: true }, { metadataNameMissing: true }]) {
@@ -307,45 +342,17 @@ try {
 	const aliasJudgeAgain = await scenario("judge-alias");
 	assert.equal(aliasJudgeAgain.calls.length, 1, "historical model alias cannot establish current effective judge");
 
-	// Failed-observation synthesis is bounded, cancellable, provenance-checked, and presented with scores.
-	const synthesized = await scenario("synthesis-inspection", { failed: true, action: "inspect-skip" });
-	assert.equal(synthesized.calls.length, 2, "failed observations trigger one synthesis request");
-	assert.ok(synthesized.messages[0].content.includes("Score-only report") && synthesized.messages[0].content.includes("Retro findings"), "successful findings retain per-session scores and limitations");
-	assert.ok(synthesized.messages[0].content.includes("\n\nRetro findings") && !synthesized.messages[0].content.includes("\\n\\nRetro findings"), "display uses actual line breaks");
-	assert.ok(synthesized.opts.inspected.some((item) => item.includes("Observed") || item.includes("repeat-failure") || item.includes("ev_")), "inspection shows bounded cited excerpt locators");
-	const synthesizedReport = reports.listRunReports(synthesized.cwd, { agentDirectory: synthesized.agentDirectory }).reports[0];
-	assert.equal(synthesizedReport.candidates[0].recurrence.distinctSessions, 1);
-	assert.deepEqual(synthesizedReport.decisions, [{ candidateId: "missed-trigger", decision: "skipped" }]);
-	const canceledAction = await scenario("cancel-action", { failed: true, action: "cancel-action" });
-	assert.deepEqual(reports.listRunReports(canceledAction.cwd, { agentDirectory: canceledAction.agentDirectory }).reports[0].decisions, [{ candidateId: "missed-trigger", decision: "cancelled" }]);
-	const canceledInspection = await scenario("cancel-inspection", { failed: true, action: "inspect-cancel" });
-	assert.deepEqual(reports.listRunReports(canceledInspection.cwd, { agentDirectory: canceledInspection.agentDirectory }).reports[0].decisions, [{ candidateId: "missed-trigger", decision: "cancelled" }]);
-	const canceledSynthesis = await scenario("cancel-synthesis", { failed: true, cancelSynthesis: true, mode: "rpc" });
-	assert.equal(canceledSynthesis.calls.length, 2);
-	const canceledReport = reports.listRunReports(canceledSynthesis.cwd, { agentDirectory: canceledSynthesis.agentDirectory }).reports[0];
-	assert.equal(canceledReport.status, "cancelled");
-	assert.equal(canceledReport.candidates.length, 0);
-	const shutdownSynthesis = await scenario("shutdown-synthesis", { failed: true, shutdownSynthesis: true });
-	assert.equal(shutdownSynthesis.calls.length, 2);
-	assert.equal(shutdownSynthesis.messages.length, 0, "shutdown during synthesis posts no result to a closing session");
-	const malformedSynthesis = await scenario("malformed-synthesis", { failed: true, malformedSynthesis: true });
-	assert.equal(reports.listRunReports(malformedSynthesis.cwd, { agentDirectory: malformedSynthesis.agentDirectory }).reports[0].candidates.length, 0);
-	const legacySynthesis = await scenario("legacy-synthesis", { failed: true, legacySynthesis: true, action: "tool-plan" });
-	assert.equal(reports.listRunReports(legacySynthesis.cwd, { agentDirectory: legacySynthesis.agentDirectory }).reports[0].candidates.length, 0);
-	assert.equal(legacySynthesis.opts.implementationPrompt, undefined, "legacy display candidates are never executable");
-	const omittedSynthesis = await scenario("omitted-synthesis-fails", { failed: true, largeFailure: true, failSynthesis: true });
-	const omittedWarnings = reports.listRunReports(omittedSynthesis.cwd, { agentDirectory: omittedSynthesis.agentDirectory }).reports[0].warnings;
-	assert.ok(omittedWarnings.some((warning) => warning.includes("omitted from candidate synthesis")) && omittedWarnings.some((warning) => warning.includes("Candidate synthesis unavailable")), "deterministic omissions remain disclosed when synthesis fails");
-	const acceptedPlan = await scenario("accepted-plan", { failed: true, action: "tool-plan" });
-	assert.match(acceptedPlan.opts.implementationPrompt, /Plan accepted retro tools/);
-	assert.deepEqual(reports.listRunReports(acceptedPlan.cwd, { agentDirectory: acceptedPlan.agentDirectory }).reports[0].decisions, [{ candidateId: "missed-trigger", decision: "accepted" }]);
-	assert.ok(existsSync(join(acceptedPlan.cwd, "docs/retro-history.md")), "accepted plan records existing history");
-	const deniedGlobal = await scenario("denied-global", { failed: true, action: "Rule", scope: "Global (may overwrite existing global files)" });
-	assert.equal(deniedGlobal.opts.globalConfirmCalled, true);
-	assert.equal(deniedGlobal.opts.implementationPrompt, undefined, "global change requires separate explicit approval");
-	const approvedGlobal = await scenario("approved-global", { failed: true, action: "Rule", scope: "Global (may overwrite existing global files)", globalApproved: true });
-	assert.ok(approvedGlobal.opts.implementationPrompt?.includes(approvedGlobal.agentDirectory), "approved global action targets global scope");
-	const failedSave = await scenario("synthesis-save-failure", { failed: true, action: "tool-plan", saveFailure: true });
+	// Task 07 is score-only: even failed dimensions must not trigger synthesis or implementation.
+	const scoreOnly = await scenario("score-only", { failed: true, action: "tool-plan" });
+	assert.equal(scoreOnly.calls.length, 1, "one initial evaluation request per selected source");
+	assert.ok(scoreOnly.messages[0].content.includes("Score-only report") && scoreOnly.messages[0].content.includes("poor"));
+	assert.equal(scoreOnly.opts.implementationPrompt, undefined);
+	assert.equal(scoreOnly.opts.globalConfirmCalled, undefined);
+	const scoreOnlyReport = reports.listRunReports(scoreOnly.cwd, { agentDirectory: scoreOnly.agentDirectory }).reports[0];
+	assert.deepEqual(scoreOnlyReport.candidates, []);
+	assert.deepEqual(scoreOnlyReport.decisions, []);
+	const failedSave = await scenario("score-save-failure", { failed: true, saveFailure: true });
+	assert.equal(failedSave.messages.length, 0, "failed report save prevents presenting actionable results");
 	assert.equal(failedSave.opts.implementationPrompt, undefined, "failed report save prevents implementation");
 	assert.ok(failedSave.notices.some((item) => item.text.includes("could not be saved")));
 

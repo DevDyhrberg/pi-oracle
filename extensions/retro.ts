@@ -9,11 +9,12 @@
 import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type SessionEntry, type SessionInfo, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRetroCandidates, parseCandidatesObject, validateCandidateSynthesis, selectCandidateSynthesisInput, evidenceOriginsFor, isExecutableCandidateV2, type RetroCandidate, type RetroCandidatesPayload } from "./retro-parse.mjs";
-import { actionOptionsFor, formatFindingsList, formatScoreReport } from "./retro-ui.mjs";
+import { parseRetroCandidates, type RetroCandidate, type RetroCandidatesPayload } from "./retro-parse.mjs";
+import { formatFindingsList, formatScoreReport } from "./retro-ui.mjs";
 import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot, selectEvidence, expandEvidence } from "./retro-evidence.mjs";
 import { buildEvaluationPrompt, parseEvaluationResponse, validateEvaluation, RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "./retro-review.mjs";
 import { runRetroModelCall } from "./retro-model";
@@ -539,6 +540,10 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify("/retro requires an interactive session with UI.", "warning");
 				return;
 			}
+			if (ctx.mode !== "tui") {
+				ctx.ui.notify(`/retro scoring is unsupported in ${ctx.mode} mode because dialog cancellation and dismissal cannot be guaranteed; no selectors opened and no session data was sent. Use TUI mode.`, "error");
+				return;
+			}
 			if (retroRunning) {
 				ctx.ui.notify("Retro is already running. Press Escape to stop it.", "warning");
 				return;
@@ -588,10 +593,6 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
-			if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
-				ctx.ui.notify("/retro scoring requires TUI or RPC dialog support; no session data was sent.", "error");
-				return;
-			}
 			const label = sessionNotify(sessionPaths);
 			ctx.ui.notify(label, "info");
 			const workflow = new AbortController();
@@ -617,9 +618,22 @@ export default function (pi: ExtensionAPI) {
 			const prepared: Array<{ result: Awaited<ReturnType<typeof extractJsonl>>; bundle: ReturnType<typeof selectEvidence>; live: boolean; label: string }> = [];
 			const errors: Array<{ sourceId: string; code: string; message: string }> = [];
 			const seen = new Set<string>();
+			const seenPaths = new Set<string>();
+			const recordInputFailure = (path: string, error: unknown) => {
+				const absolute = resolve(ctx.cwd, path);
+				const digest = createHash("sha256").update(absolute).digest("hex");
+				const sourceId = `src_invalid_${digest.slice(0, 24)}`;
+				const message = truncate(error instanceof Error ? error.message : String(error), 500);
+				report.sources.push({ sourceId, sessionId: `invalid-${digest.slice(0, 24)}`, familyId: `invalid-${digest.slice(0, 24)}`, path: absolute, cwd: ctx.cwd, leafId: null, cutoff: { entryId: null, line: null, byteLength: null, capturedAt: new Date().toISOString() }, fingerprint: digest, warnings: [message], selectionVersion: "invalid-source", availableRefs: [], excerpts: [] });
+				errors.push({ sourceId, code: "invalid-source", message });
+			};
 				for (const selectedPath of sessionPaths ?? []) {
+					const selectedAbsolute = resolve(ctx.cwd, selectedPath);
+					if (seenPaths.has(selectedAbsolute)) continue;
 					try {
-						const path = realpathSync(resolve(ctx.cwd, selectedPath));
+						const path = realpathSync(selectedAbsolute);
+						if (seenPaths.has(path)) continue;
+						seenPaths.add(path);
 						const live = path === currentRealPath;
 						const metadata = metadataByPath.get(path);
 						const result = live
@@ -627,9 +641,17 @@ export default function (pi: ExtensionAPI) {
 							: await extractJsonl(path);
 						if (seen.has(result.snapshot.fingerprint)) continue;
 						seen.add(result.snapshot.fingerprint);
+						const hasUsableEvidence = result.events.some((event: { kind: string; text?: string; toolName?: string }) =>
+							((event.kind === "user" || event.kind === "assistant" || event.kind === "tool-result") && typeof event.text === "string" && event.text.trim().length > 0) ||
+							((event.kind === "tool-call" || event.kind === "nested-call") && typeof event.toolName === "string" && event.toolName.length > 0));
+						if (!hasUsableEvidence) {
+							recordInputFailure(path, new Error("Selected source contains no valid session evidence."));
+							continue;
+						}
 						prepared.push({ result, bundle: selectEvidence(result.snapshot, result.events), live, label: sessionDisplayName(metadata, 80) || truncate(basename(path), 80) });
 					} catch (error) {
-						report.warnings.push(`Could not capture selected source ${basename(selectedPath)}: ${truncate(error instanceof Error ? error.message : String(error), 240)}`);
+						seenPaths.add(selectedAbsolute);
+						recordInputFailure(selectedPath, error);
 					}
 				}
 				if (!sessionPaths?.length) {
@@ -703,34 +725,6 @@ export default function (pi: ExtensionAPI) {
 				report.scoringErrors = errors;
 				report.reuseProvenance = reuseProvenance;
 				report.status = workflow.signal.aborted ? "cancelled" : !prepared.length ? "failed" : errors.length || report.warnings.length ? (report.evaluations.length ? "partial" : "failed") : "review_ready";
-				const failed = new Set(report.evaluations.flatMap((evaluation) => evaluation.dimensions.filter((dimension) => dimension.score !== null && dimension.score < 0.5).map((dimension) => `${evaluation.sourceId}/${dimension.id}`)));
-				const synthesisSources = report.evaluations.flatMap((evaluation) => {
-					const source = report.sources.find((item) => item.sourceId === evaluation.sourceId);
-					if (!source) return [];
-					return [{ sourceId: evaluation.sourceId, sessionId: source.sessionId, familyId: source.familyId, familyUncertain: source.warnings.some((warning) => warning.includes("family is unverifiable") || warning.includes("family unverifiable")), evaluationId: `${evaluation.sourceId}:${evaluation.sourceFingerprint}`, evidenceOrigins: evidenceOriginsFor(source.excerpts), observations: evaluation.observations.filter((observation) => observation.dimensionIds.some((id) => failed.has(`${evaluation.sourceId}/${id}`))) }];
-				}).filter((source) => source.observations.length);
-				let candidates: RetroCandidate[] = [];
-				if (synthesisSources.length && !workflow.signal.aborted) {
-					const bounded = selectCandidateSynthesisInput(synthesisSources);
-					if (bounded.omitted) report.warnings.push(`${bounded.omitted} failed observations omitted from candidate synthesis by deterministic order; serialized evidence input was limited to ${bounded.serializedChars} characters.`);
-					if (!bounded.sources.length) report.warnings.push("All failed observations exceeded the complete serialized synthesis-input bound; no candidate request was sent.");
-					else {
-					const synthesisPrompt = `Group only the supplied validated failed-dimension observations into up to 10 preventive findings. Return one JSON object: {"schemaVersion":2,"candidates":[...]}. Each candidate must contain exactly these model-authored fields: id (lowercase hyphen slug, 1-64 chars), title, severity (integer 1-5; 1 is highest urgency/severity and 5 lowest), category, implementation, recommended (only for rule-or-skill), evidence, why, change, observationRefs, evidenceRefs, rootCause, hypothesis (string or null), targetBehavior. Each prose field is nonempty and at most 2,000 chars. candidate IDs must be unique; observationRefs (1-24, unique) are exact {sourceId,evaluationId,observationId} tuples from this input; evidenceRefs (1-20, unique) must belong to those observations. rootCause must match all cited observations and be one of missing_instruction, stale_instruction, missed_trigger, noncompliance, missing_capability, missing_check, unknown. Categories: navigation, checks, standards, steering, tools, no-op, access. Compatibility: category checks requires implementation check and forbids recommended; other categories require implementation rule, skill, rule-or-skill (with recommended rule/skill), or tool-plan; tool-plan only supports tools/access. Do not send recurrence, impact or counts; extension derives these. Explain observed behavior separately from causal hypothesis; keep uncertain causes explicitly hypothetical. Consider stale instructions, missed triggers, missing configuration/checks, capability gaps, and legitimate exploration. Mechanical problems belong in checks/check, never a rule/skill workaround. Use smallest preventive remedy. Make no elapsed-time or cost claims. The supplied source/session/family provenance includes uncertainty; do not treat uncertain families as verified independent. Input JSON follows:\n${JSON.stringify(bounded.input)}`;
-					try {
-						await withCancelDialog(ctx, workflow, async () => {
-							const response = await runRetroModelCall(ctx, { systemPrompt: "Synthesize evidence-backed Retro findings. Return contract JSON only; no tools.", userPrompt: synthesisPrompt, signal: workflow.signal });
-							(report.usage as { requests: unknown[] }).requests.push({ sourceId: bounded.sources[0].sourceId, requestIndex: 2, requested: { ...response.requested, responseModel: null }, reported: { provider: response.actual.provider, model: response.actual.model, responseModel: response.actual.responseModel }, usage: response.usage ? { status: "available", value: response.usage } : { status: "unavailable" } });
-							const parsed = parseCandidatesObject(response.text);
-							if (!parsed || parsed.schemaVersion !== 2) throw new Error("Synthesis did not return a v2 provenance payload");
-							const verified = validateCandidateSynthesis(parsed, bounded.sources);
-							candidates = verified.candidates;
-							report.candidates = candidates;
-						}, "Retro candidate synthesis in progress");
-					} catch (error) {
-						if (!workflow.signal.aborted) report.warnings.push(`Candidate synthesis unavailable: ${truncate(error instanceof Error ? error.message : String(error), 300)}`);
-					}
-					}
-				}
 				if (workflow.signal.aborted) report.status = "cancelled";
 				report.status = report.status === "review_ready" ? "review_ready" : report.status;
 				report.updatedAt = new Date().toISOString();
@@ -738,46 +732,8 @@ export default function (pi: ExtensionAPI) {
 				catch { ctx.ui.notify("Report could not be saved; results are unsaved and no implementation action is available.", "error"); return; }
 				if (sessionClosing || ctx.sessionManager.getSessionId() !== runSessionId) return;
 				const scoreDisplay = formatScoreReport(report, prepared.map(({ bundle }) => bundle));
-				const displayCandidates = candidates.map((candidate) => ({ ...candidate, evidence: `${candidate.evidence}\nSource sessions: ${candidate.observationRefs?.map((ref) => { const source = report.sources.find((item) => item.sourceId === ref.sourceId); return source?.name ?? source?.sessionId ?? ref.sourceId; }).join(", ") ?? "unknown"}` }));
-				const display = candidates.length ? `${scoreDisplay}\n\n${formatFindingsList(displayCandidates)}\n\nImplementation is agent-assisted; this is not an exact preapproved diff. Recurrence is code-derived; limitations are shown per finding.` : "No provenance-valid candidates.\n\n" + scoreDisplay;
-				ctx.ui.notify(`Report saved. ${report.evaluations.length} scored, ${errors.length} failed, ${reused} reused; ${candidates.length} grouped findings.`, "info");
-				pi.sendMessage({ customType: RETRO_FINDINGS_TYPE, content: display, display: true });
-				const saveDecision = async (candidateId: string, decision: "accepted" | "skipped" | "cancelled") => {
-					report.decisions.push({ candidateId, decision });
-					report.updatedAt = new Date().toISOString();
-					await saveRunReport(report, { cwd: ctx.cwd });
-				};
-				for (const [candidateIndex, candidate] of candidates.entries()) {
-					if (!isExecutableCandidateV2(candidate)) continue;
-					let action: string | undefined;
-					while (true) {
-						action = await ctx.ui.select(`Choose action: ${candidate.title}`, [...actionOptionsFor(candidate).filter((option) => option !== "Skip"), "Inspect cited evidence", "Skip"]);
-						if (action !== "Inspect cited evidence") break;
-						const excerpts = (candidate.evidenceRefs ?? []).map((ref) => {
-							const item = report.sources.flatMap((source) => source.excerpts.map((excerpt) => ({ source, excerpt }))).find(({ excerpt }) => excerpt.ref === ref);
-							return item ? `${item.source.name ?? item.source.sessionId} — ${ref}: ${truncate(item.excerpt.text, 800)}` : `${ref}: unavailable`;
-						});
-						const inspected = await ctx.ui.select(`Cited bounded evidence: ${candidate.title}`, excerpts.length ? excerpts : ["No excerpts available"]);
-						if (inspected === undefined) { action = undefined; break; }
-					}
-					if (!action) { await saveDecision(candidate.id, "cancelled"); for (const pending of candidates.slice(candidateIndex + 1)) await saveDecision(pending.id, "cancelled"); break; }
-					if (action === "Skip") { await saveDecision(candidate.id, "skipped"); continue; }
-					const kind = action.toLowerCase().includes("tool plan") ? "tool-plan" : action.toLowerCase().includes("check") ? "check" : action.toLowerCase().includes("skill") ? "skill" : "rule";
-					const scopeChoice = kind === "check" || kind === "tool-plan" ? SCOPE_REPO : await ctx.ui.select(`Scope for ${candidate.title}`, [SCOPE_REPO, SCOPE_GLOBAL]);
-					if (!scopeChoice) { await saveDecision(candidate.id, "cancelled"); for (const pending of candidates.slice(candidateIndex + 1)) await saveDecision(pending.id, "cancelled"); break; }
-					const scope: "global" | "repo" = scopeChoice === SCOPE_GLOBAL ? "global" : "repo";
-					if (scope === "global" && !(await ctx.ui.confirm("Approve global change", `Allow agent-assisted ${kind} implementation in global scope? The exact diff is not preapproved.`))) { await saveDecision(candidate.id, "skipped"); continue; }
-					const accepted = [{ candidate, kind: kind as RetroKind, scope, absolutePath: destinationPath(candidate, kind as RetroKind, scope, ctx.cwd, agentDirectory) }];
-					await saveDecision(candidate.id, "accepted");
-					const plans = kind === "tool-plan" ? new Set(accepted.map((item) => safePlanPath(item.absolutePath, ctx.cwd))) : undefined;
-					planPaths = plans;
-					writePolicy = { paths: plans ?? new Set(accepted.map((item) => safePlanPath(item.absolutePath, ctx.cwd))), ...(kind === "check" ? { repoRoot: resolve(ctx.cwd) } : {}) };
-					writtenPlans = new Set();
-					try { await runLoggedTurn(ctx, accepted, buildImplementationPrompt(accepted, writingForAgentsDir)); }
-					catch (error) { ctx.ui.notify(`Agent-assisted implementation did not complete: ${error instanceof Error ? error.message : String(error)}`, "error"); }
-					finally { planPaths = undefined; writePolicy = undefined; }
-				}
-				if (report.decisions.length) { report.updatedAt = new Date().toISOString(); await saveRunReport(report, { cwd: ctx.cwd }); }
+				ctx.ui.notify(`Report saved. ${report.evaluations.length} scored, ${errors.length} failed, ${reused} reused.`, "info");
+				pi.sendMessage({ customType: RETRO_FINDINGS_TYPE, content: scoreDisplay, display: true });
 			} finally {
 				shutdown();
 				ctx.ui.setStatus("retro", undefined);

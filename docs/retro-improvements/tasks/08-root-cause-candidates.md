@@ -41,6 +41,14 @@ Turn scored observations into grouped suggestions and reconnect the existing can
 
 Run parser/action/format tests, pipeline and loader scenarios, `npm run typecheck`, and `npm run check`. Add rejected foreign-ref/invalid-matrix fixtures and successful empty/safety/grouped cases. Gate A manual check uses synthetic/local approved sessions only; live-model quality remains a separate verification item.
 
+### Gate A receipt
+
+- Provider-neutral checks passed: `npm run typecheck`, `npm run check`, and `git diff --check ab36bcec48dd854519b8e09173299e51268fe993`.
+- Installed Pi 1.7.0, isolated synthetic repo/agent directory, and loopback fixture: `/retro` completion appeared and Enter opened the selector. The grouped fixture displayed 3 sessions / 3 verified families; cited evidence was inspectable. Skip and Escape cancellation were exercised.
+- Global-scope rerun: selected **No**. The approval dialog closed back to the candidate detail; the reloaded isolated-agent report records `shared-failure` as `skipped`. The fixture log contains scoring/synthesis requests only—no implementation request—and no global artifact was created.
+- Plan-only rerun: the fixture stayed up through the write and final response (`Plan written; no implementation was performed.`). The TUI returned to idle with no connection error. The only repo files created were `docs/retro-plans/loopback-plan.md` and the expected `docs/retro-history.md` audit log; no implementation artifact was written. `listRunReports` reloaded the isolated-agent report with `loopback-plan` accepted and its observation/evidence refs.
+- Gate A host verification passed. No live-model quality test was run.
+
 ## Stop boundary
 
 Do not crawl skills, preview/apply generated full-file replacements, or claim later effectiveness. Existing implementation is deliberately retained until 09–12; document its limits honestly.

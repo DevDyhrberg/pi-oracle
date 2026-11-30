@@ -12,6 +12,7 @@ let prefix = dirname(realpathSync(bin));
 while (!existsSync(join(prefix, "package.json")) || JSON.parse(readFileSync(join(prefix, "package.json"))).name !== "@earendil-works/pi-coding-agent") prefix = dirname(prefix);
 const { loadExtensions } = await import(pathToFileURL(join(prefix, "dist/core/extensions/loader.js")));
 const { SessionManager } = await import(pathToFileURL(join(prefix, "dist/index.js")));
+const { resolveToCwd: piResolveToCwd } = await import(pathToFileURL(join(prefix, "dist/core/tools/path-utils.js")));
 const originalList = SessionManager.list;
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "retro-pipeline-")));
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -65,6 +66,7 @@ async function scenario(name, opts = {}) {
 	const calls = [], notices = [], messages = [], statuses = [];
 	let selectorCalls = 0;
 	let actionSelections = 0;
+	let actionGuardChecks = 0;
 	let releaseModel;
 	let authAvailable = !opts.missingAuth;
 	const modelGate = new Promise((resolve) => { releaseModel = resolve; });
@@ -92,7 +94,9 @@ async function scenario(name, opts = {}) {
 					if (opts.holdSynthesis || opts.cancelSynthesis || opts.shutdownSynthesis) return { async *[Symbol.asyncIterator]() { await modelGate; }, result: async () => ({ role: "assistant", content: [{ type: "text", text: JSON.stringify({ schemaVersion: 2, candidates: [] }) }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: {}, stopReason: "stop", timestamp: Date.now() }) };
 					const observations = supplied.observations;
 					const isPlan = opts.action === "tool-plan";
-					const candidate = { id: "missed-trigger", title: "Respond to the trigger", severity: 1, category: isPlan ? "tools" : "navigation", implementation: isPlan ? "tool-plan" : "rule", evidence: "A repeated failure was observed.", why: "The trigger may not be recognized.", change: "Respond when the trigger occurs.", observationRefs: observations.map((item) => ({ sourceId: item.sourceId, evaluationId: item.evaluationId, observationId: item.observation.id })), evidenceRefs: [...new Set(observations.flatMap((item) => item.observation.evidenceRefs))], rootCause: observations[0].observation.rootCause, hypothesis: "The trigger may be unclear.", targetBehavior: "Respond when the trigger occurs." };
+					const isSkill = opts.action === "Skill";
+					const isCheck = opts.action === "Check";
+					const candidate = { id: "missed-trigger", title: "Respond to the trigger", severity: 1, category: isPlan || isSkill ? "tools" : isCheck ? "checks" : "navigation", implementation: isPlan ? "tool-plan" : isSkill ? "skill" : isCheck ? "check" : "rule", evidence: "A repeated failure was observed.", why: "The trigger may not be recognized.", change: "Respond when the trigger occurs.", observationRefs: observations.map((item) => ({ sourceId: item.sourceId, evaluationId: item.evaluationId, observationId: item.observation.id })), evidenceRefs: [...new Set(observations.flatMap((item) => item.observation.evidenceRefs))], rootCause: observations[0].observation.rootCause, hypothesis: "The trigger may be unclear.", targetBehavior: "Respond when the trigger occurs." };
 					const synthPayload = opts.legacySynthesis ? { candidates: [candidate] } : opts.malformedSynthesis ? { schemaVersion: 2, candidates: [{ ...candidate, observationRefs: [{ sourceId: "foreign", evaluationId: "foreign", observationId: "x" }] }] } : { schemaVersion: 2, candidates: [candidate] };
 					const response = { role: "assistant", content: [{ type: "text", text: JSON.stringify(synthPayload) }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 40, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() };
 					return { async *[Symbol.asyncIterator]() {}, result: async () => response };
@@ -131,7 +135,7 @@ async function scenario(name, opts = {}) {
 		},
 		sessionManager: {
 			getBranch: () => liveBranch, getLeafId: () => "live-leaf", getSessionFile: () => opts.missingCurrentFile ? join(cwd, "allocated-not-yet-created.jsonl") : opts.invalidOnly || opts.nullContent || opts.legacy || opts.partialDamage || (opts.expansion && !opts.liveExpansion) ? undefined : primary,
-			getSessionId: () => "session-fixture", getCwd: () => cwd, getSessionName: () => "Live session",
+			getSessionId: () => opts.changeAfterDecisionSave && opts.actionSelected && ++actionGuardChecks >= 3 ? "changed-session" : "session-fixture", getCwd: () => cwd, getSessionName: () => "Live session",
 		},
 		ui: {
 			notify: (text, level) => notices.push({ text, level }), setStatus: (_key, value) => statuses.push(value), setEditorText() {},
@@ -145,7 +149,11 @@ async function scenario(name, opts = {}) {
 					if (title === "Retro candidate synthesis in progress" && opts.cancelSynthesis) setTimeout(() => resolve("Cancel scoring"), 0);
 					if (title.startsWith("Choose action:") && (opts.action === "inspect-skip" || opts.action === "inspect-cancel")) return resolve(actionSelections++ === 0 ? "Inspect cited evidence" : "Skip");
 					if (title.startsWith("Choose action:") && opts.action === "cancel-action") return resolve(undefined);
-					if (title.startsWith("Choose action:") && opts.action) return resolve(opts.action === "tool-plan" ? "Create tool plan" : opts.action);
+					if (title.startsWith("Choose action:") && opts.action) {
+						opts.actionSelected = true;
+						if (opts.shutdownActionDialog) for (const handler of extension.handlers.get("session_shutdown") ?? []) handler({ type: "session_shutdown", reason: "quit" }, ctx);
+						return resolve(opts.action === "tool-plan" ? "Create tool plan" : opts.action);
+					}
 					if (title.startsWith("Choose action:")) return resolve("Skip");
 					if (title === "Scope for Respond to the trigger") return resolve(opts.scope ?? "Repo");
 					if (title.startsWith("Cited bounded evidence:")) { opts.inspected = choices; return resolve(opts.action === "inspect-cancel" ? undefined : choices[0]); }
@@ -159,10 +167,25 @@ async function scenario(name, opts = {}) {
 	runtime.sendMessage = (message) => messages.push(message);
 	runtime.sendUserMessage = async (prompt) => {
 		opts.implementationPrompt = prompt;
-		if (opts.action === "Rule") {
+		if (opts.action === "Rule" || opts.action === "Skill") {
 			const handlers = extension.handlers.get("tool_call") ?? [];
-			const blocked = await handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ type: "tool_call", toolCallId: "foreign-write", toolName: "write", input: { path: join(cwd, "unapproved.md"), content: "not allowed" } }, ctx), Promise.resolve(undefined));
-			assert.equal(blocked?.block, true, "rule/skill implementation is restricted to its approved destination");
+			const checkTool = async (toolName, input) => handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ type: "tool_call", toolCallId: `test-${toolName}`, toolName, input }, ctx), Promise.resolve(undefined));
+			const approvedPath = prompt.match(/Path: ([^\n]+)/)?.[1];
+			assert.ok(approvedPath, "rule action names its approved destination");
+			assert.equal(await checkTool("write", { path: approvedPath, content: "approved" }), undefined, "the approved destination remains writable");
+			assert.equal((await checkTool("write", { path: join(cwd, "unapproved.md"), content: "not allowed" }))?.block, true, "writes outside the exact rule destination are blocked");
+			assert.equal((await checkTool("bash", { command: "echo bypass" }))?.block, true, "shell cannot bypass the rule destination");
+			assert.equal((await checkTool("mcp__filesystem_write", { path: approvedPath, content: "bypass" }))?.block, true, "custom mutation tools cannot bypass the rule destination");
+		}
+		if (opts.action === "Check") {
+			const handlers = extension.handlers.get("tool_call") ?? [];
+			const checkTool = async (toolName, input) => handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ type: "tool_call", toolCallId: `check-${toolName}`, toolName, input }, ctx), Promise.resolve(undefined));
+			assert.equal(await checkTool("write", { path: join(cwd, "src", "allowed.mjs"), content: "within repo" }), undefined, "check may write inside the approved repository");
+			assert.equal((await checkTool("write", { path: join(temp, "outside-repo.md"), content: "out of scope" }))?.block, true, "check cannot write outside the approved repository");
+			assert.equal(piResolveToCwd("@../outside-repo.md", cwd), join(temp, "outside-repo.md"), "fixture models Pi's @-prefix path normalization outside the repo");
+			assert.equal((await checkTool("write", { path: "@../outside-repo.md", content: "normalized out of scope" }))?.block, true, "Pi-normalized out-of-repo writes are rejected before tracking/authorization");
+			assert.equal((await checkTool("bash", { command: "echo unrestricted" }))?.block, true, "check cannot use unrestricted shell without a repo sandbox");
+			assert.equal((await checkTool("mcp__filesystem_write", { path: join(cwd, "src", "allowed.mjs"), content: "bypass" }))?.block, true, "check cannot use custom mutation tools without a repo sandbox");
 		}
 		if (opts.action === "tool-plan") {
 			const approvedPath = prompt.match(/Path: ([^\n]+)/)?.[1];
@@ -175,6 +198,8 @@ async function scenario(name, opts = {}) {
 			assert.equal(writeResult, undefined, "plan approval permits only its fixed destination");
 			const foreignWrite = await handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ ...writeEvent, input: { path: join(cwd, "unapproved.md"), content: "not allowed" } }, ctx), Promise.resolve(undefined));
 			assert.equal(foreignWrite?.block, true, "plan approval blocks writes outside its fixed destination");
+			const ambiguousPlanPath = await handlers.reduce(async (prior, handler) => (await prior) ?? await handler({ ...writeEvent, input: { path: "@../outside-plan.md", content: "not allowed" } }, ctx), Promise.resolve(undefined));
+			assert.equal(ambiguousPlanPath?.block, true, "plan approval rejects Pi-normalized ambiguous destinations");
 			mkdirSync(dirname(approvedPath), { recursive: true }); writeFileSync(approvedPath, "Synthetic plan only.");
 			for (const handler of extension.handlers.get("tool_result") ?? []) await handler({ type: "tool_result", toolCallId: "plan-write", toolName: "write", input: { path: approvedPath }, content: [], isError: false }, ctx);
 		}
@@ -226,7 +251,7 @@ try {
 	assert.ok(live.calls[0].context.messages[0].content.includes("LIVE-ONLY"));
 	assert.ok(!live.calls[0].context.messages[0].content.includes("live-alias evidence"));
 	assert.ok(live.calls[0].options.signal instanceof AbortSignal);
-	assert.ok(live.messages[0].content.includes("Score-only report"));
+	assert.ok(live.messages[0].content.includes("Scored report"));
 	assert.ok(live.messages[0].content.includes("Historical instruction context unavailable"));
 	assert.ok(live.statuses.at(-1) === undefined);
 	assert.equal(live.opts.progressSignal.aborted, true, "successful completion programmatically closes the progress dialog");
@@ -241,7 +266,7 @@ try {
 	assert.equal(midCancelled.calls.length, 1);
 	assert.equal(midCancelled.opts.progressSignal.aborted, true, "completion/cancellation closes its own progress dialog");
 	assert.equal(midCancelled.messages.length, 1);
-	assert.ok(midCancelled.messages[0].content.includes("Score-only report (cancelled)"));
+	assert.ok(midCancelled.messages[0].content.includes("Scored report (cancelled)"));
 	assert.ok(midCancelled.messages[0].content.includes("No sessions scored"));
 	const shuttingDown = await scenario("shutdown-request", { holdRequest: true, shutdownDuringRequest: true });
 	assert.equal(shuttingDown.messages.length, 0, "shutdown must not post a result into a closing session");
@@ -342,15 +367,43 @@ try {
 	const aliasJudgeAgain = await scenario("judge-alias");
 	assert.equal(aliasJudgeAgain.calls.length, 1, "historical model alias cannot establish current effective judge");
 
-	// Task 07 is score-only: even failed dimensions must not trigger synthesis or implementation.
+	// Failed-dimension observations synthesize provenance-backed findings and retain plan-only semantics.
 	const scoreOnly = await scenario("score-only", { failed: true, action: "tool-plan" });
-	assert.equal(scoreOnly.calls.length, 1, "one initial evaluation request per selected source");
-	assert.ok(scoreOnly.messages[0].content.includes("Score-only report") && scoreOnly.messages[0].content.includes("poor"));
-	assert.equal(scoreOnly.opts.implementationPrompt, undefined);
+	assert.equal(scoreOnly.calls.length, 2, "one evaluation request and one synthesis request for the selected source");
+	assert.ok(scoreOnly.messages[0].content.includes("Scored report") && scoreOnly.messages[0].content.includes("poor"));
+	assert.ok(scoreOnly.messages[0].content.includes("Observed recurrence: 1 sessions / 1 verified families (isolated)"));
+	assert.ok(scoreOnly.opts.implementationPrompt.includes("Tool plan"));
 	assert.equal(scoreOnly.opts.globalConfirmCalled, undefined);
 	const scoreOnlyReport = reports.listRunReports(scoreOnly.cwd, { agentDirectory: scoreOnly.agentDirectory }).reports[0];
-	assert.deepEqual(scoreOnlyReport.candidates, []);
-	assert.deepEqual(scoreOnlyReport.decisions, []);
+	assert.equal(scoreOnlyReport.candidates.length, 1);
+	assert.deepEqual(scoreOnlyReport.decisions, [{ candidateId: "missed-trigger", decision: "accepted" }]);
+	const ruleToolBoundaries = await scenario("rule-tool-boundaries", { failed: true, action: "Rule" });
+	assert.ok(ruleToolBoundaries.opts.implementationPrompt, "rule implementation can proceed after passing tool-boundary checks");
+	const skillToolBoundaries = await scenario("skill-tool-boundaries", { failed: true, action: "Skill" });
+	assert.ok(skillToolBoundaries.opts.implementationPrompt, "skill implementation can proceed after passing tool-boundary checks");
+	const checkToolBoundaries = await scenario("check-tool-boundaries", { failed: true, action: "Check" });
+	assert.ok(checkToolBoundaries.opts.implementationPrompt, "check implementation can proceed with only repo-scoped writes and inspection");
+	const shutdownAction = await scenario("shutdown-action-dialog", { failed: true, action: "Rule", shutdownActionDialog: true });
+	assert.equal(shutdownAction.opts.implementationPrompt, undefined, "shutdown during an action dialog prevents implementation");
+	const changedAfterSave = await scenario("changed-after-decision-save", { failed: true, action: "Rule", changeAfterDecisionSave: true });
+	assert.equal(changedAfterSave.opts.implementationPrompt, undefined, "session change observed after decision persistence prevents implementation");
+	const decisionReport = reports.listRunReports(changedAfterSave.cwd, { agentDirectory: changedAfterSave.agentDirectory }).reports[0];
+	assert.deepEqual(decisionReport.decisions, [{ candidateId: "missed-trigger", decision: "accepted" }]);
+	const emptyFindings = await scenario("empty-findings");
+	assert.equal(emptyFindings.calls.length, 1, "passing/null dimensions do not trigger synthesis");
+	assert.ok(emptyFindings.messages[0].content.includes("No provenance-valid candidates"));
+	const inspectedAndSkipped = await scenario("inspect-and-skip", { failed: true, action: "inspect-skip" });
+	assert.ok(inspectedAndSkipped.opts.inspected?.length, "cited excerpts can be inspected before deciding");
+	const inspectSkipReport = reports.listRunReports(inspectedAndSkipped.cwd, { agentDirectory: inspectedAndSkipped.agentDirectory }).reports[0];
+	assert.deepEqual(inspectSkipReport.decisions, [{ candidateId: "missed-trigger", decision: "skipped" }]);
+	const actionCancelled = await scenario("cancel-action", { failed: true, action: "cancel-action" });
+	const cancelledReport = reports.listRunReports(actionCancelled.cwd, { agentDirectory: actionCancelled.agentDirectory }).reports[0];
+	assert.deepEqual(cancelledReport.decisions, [{ candidateId: "missed-trigger", decision: "cancelled" }]);
+	const globalDeclined = await scenario("global-declined", { failed: true, action: "Rule", scope: "Global (may overwrite existing global files)", globalApproved: false });
+	assert.equal(globalDeclined.opts.globalConfirmCalled, true, "global scope requires an explicit approval prompt");
+	assert.equal(globalDeclined.opts.implementationPrompt, undefined, "declined global approval cannot start implementation");
+	const declinedReport = reports.listRunReports(globalDeclined.cwd, { agentDirectory: globalDeclined.agentDirectory }).reports[0];
+	assert.deepEqual(declinedReport.decisions, [{ candidateId: "missed-trigger", decision: "skipped" }]);
 	const failedSave = await scenario("score-save-failure", { failed: true, saveFailure: true });
 	assert.equal(failedSave.messages.length, 0, "failed report save prevents presenting actionable results");
 	assert.equal(failedSave.opts.implementationPrompt, undefined, "failed report save prevents implementation");

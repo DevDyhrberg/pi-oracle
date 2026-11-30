@@ -50,7 +50,7 @@ The initial Git commit (`4b73a88`) already contains work for tasks 01–08. The 
 | 05 | [Isolated model calls](tasks/05-isolated-model-calls.md) — **complete** | 01 | Tool-free model calls with cancellation and limits |
 | 06 | [Local report storage](tasks/06-local-report-storage.md) — **complete** | 04 | Atomic, versioned, private run reports |
 | 07 | [Per-session scoring](tasks/07-per-session-scoring.md) — **complete** | 03, 04, 05, 06 | Scoring flow reachable from `/retro` |
-| 08 | [Root-cause candidates](tasks/08-root-cause-candidates.md) | 07 | Provenance-backed grouped findings and existing action types |
+| 08 | [Root-cause candidates](tasks/08-root-cause-candidates.md) — **complete** | 07 | Provenance-backed grouped findings and existing action types |
 | 09 | [Guidance inspection](tasks/09-guidance-inspection.md) | 08 | Bounded current guidance and explicit historical uncertainty |
 | 10 | [Staged proposals](tasks/10-staged-proposals.md) | 09 | Validated, unapplied rule/skill/plan proposals |
 | 11 | [Preview and apply](tasks/11-preview-and-apply.md) | 10 | Exact approval, stale-file protection, safe application |
@@ -72,6 +72,8 @@ The initial Git commit (`4b73a88`) already contains work for tasks 01–08. The 
 **Task 06 completion receipt:** Reviewed `task-06-local-report-storage` against `036f834`. Changed `extensions/retro-store.mjs` and `scripts/check-retro-store.mjs`; report contracts and `/retro` orchestration are unchanged. First publication now rejects a concurrent creation, preserves the competing report, and removes the temporary file. Malformed JSON yields a generic read/list warning without quoting the report. Both regressions, the existing store fixtures, `npm run typecheck`, `npm run check`, and `git diff --check main` passed. No live model was called. Task 07 can start after 05 and 06 are integrated.
 
 **Task 07 completion receipt:** Reviewed `task-07-per-session-scoring` against `4ad8320`. Changed `extensions/retro.ts` and `scripts/check-retro-pipeline.mjs`; the work ends at a saved per-session score report, with no synthesis or implementation. Missing and unusable inputs are counted as failures without calling the judge; supported legacy and damaged-but-usable sessions remain scoreable. RPC fails closed before opening selectors or sending evidence because Pi 1.7.0 cannot dismiss the client dialog through its RPC protocol. The coordinator verified the unsupported-mode notice on installed Pi RPC. Separately, the executor verified Escape, Cancel scoring, successful completion, and reinvocation on installed Pi 1.7.0 TUI using synthetic sessions and a loopback judge (two cancelled and two completed reports). This verifies host behavior, not live-model quality. `npm run typecheck`, `npm run check` (including the pipeline), and `git diff --check` passed. Task 08 can start after 07 is integrated.
+
+**Task 08 completion receipt:** Reviewed `task-08-root-cause-candidates` against `ab36bcec48dd854519b8e09173299e51268fe993`. Changed `extensions/retro.ts`, `extensions/retro-parse.mjs`, `scripts/check-retro-parse.mjs`, and `scripts/check-retro-pipeline.mjs`; no contract changes. Typecheck, automated checks, and diff checks passed. The [Gate A receipt](tasks/08-root-cause-candidates.md#gate-a-receipt) records installed Pi 1.7.0 verification with synthetic sessions and a provider-neutral loopback fixture, including declined global approval and a completed plan-only turn. Live-model quality was not tested. Gate A is complete; Task 09 can start once 08 is integrated.
 
 ### Scheduling
 

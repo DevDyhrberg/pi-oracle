@@ -251,9 +251,14 @@ try {
 	assert.equal(readFileSync(path, "utf8"), unsupportedBytes);
 	assert.equal(findReusableEvaluation(cwd, requested, { agentDirectory }), undefined);
 
-	// Oversized, corrupt and future-version reports are visible only as warnings.
-	writeFileSync(path, "not json");
-	assert.match(readRunReport(cwd, report.runId, { agentDirectory }).warning, /Could not read|Invalid/);
+	// Malformed report warnings never echo sensitive contents, in reads or listings.
+	writeFileSync(path, '{"api_key":"synthetic-private-credential"');
+	const malformedRead = readRunReport(cwd, report.runId, { agentDirectory });
+	assert.match(malformedRead.warning, /malformed JSON/);
+	assert.ok(!malformedRead.warning.includes("synthetic-private-credential"));
+	const malformedListing = listRunReports(cwd, { agentDirectory });
+	assert.ok(malformedListing.warnings.some((warning) => /malformed JSON/.test(warning)));
+	assert.ok(malformedListing.warnings.every((warning) => !warning.includes("synthetic-private-credential")));
 	writeFileSync(path, JSON.stringify({ ...report, schemaVersion: 99 }));
 	assert.match(readRunReport(cwd, report.runId, { agentDirectory }).warning, /Unsupported run report version/);
 	writeFileSync(path, " ".repeat(MAX_RUN_REPORT_BYTES + 1));
@@ -283,6 +288,14 @@ try {
 	renameSync(runDir, moved); symlinkSync(moved, runDir);
 	await assert.rejects(() => saveRunReport(parentReport, { cwd, agentDirectory }), /Unsafe run directory/);
 	rmSync(runDir); renameSync(moved, runDir);
+
+	// A competing first publication must survive unchanged; the failed save cleans its temp file.
+	const racingCreate = createRunReport(cwd, { agentDirectory });
+	const racingPath = reportPathFor(cwd, racingCreate.runId, agentDirectory);
+	const competingBytes = '{"synthetic":"competing report"}';
+	await assert.rejects(saveRunReport(racingCreate, { cwd, agentDirectory, _testHooks: { afterTempWrite() { writeFileSync(racingPath, competingBytes, { flag: "wx" }); } } }), /EEXIST/);
+	assert.equal(readFileSync(racingPath, "utf8"), competingBytes);
+	assert.deepEqual(readdirSync(dirname(racingPath)).filter((name) => name.endsWith(".tmp")), []);
 
 	// A non-file destination is a creation conflict, not an overwrite opportunity.
 	const conflict = createRunReport(cwd, { agentDirectory });

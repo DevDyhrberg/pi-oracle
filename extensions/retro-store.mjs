@@ -233,8 +233,8 @@ function assertSafeReportDestination(path) {
 	}
 }
 
-/** @param {string} path @param {string} text @param {(()=>void|Promise<void>)|undefined} afterTempWrite */
-async function atomicWrite(path, text, afterTempWrite) {
+/** @param {string} path @param {string} text @param {boolean} replaceExisting @param {(()=>void|Promise<void>)|undefined} afterTempWrite */
+async function atomicWrite(path, text, replaceExisting, afterTempWrite) {
 	assertSafeReportDestination(path);
 	const tempPath = join(dirname(path), `.report.${randomUUID()}.tmp`);
 	let fd;
@@ -246,9 +246,9 @@ async function atomicWrite(path, text, afterTempWrite) {
 		if (process.platform !== "win32") chmodSync(tempPath, 0o600);
 		if (afterTempWrite) await afterTempWrite();
 		assertSafeReportDestination(path);
-		if (existsSync(path)) renameSync(tempPath, path);
+		// First publication is always exclusive, even if a report appeared during the write.
+		if (replaceExisting) renameSync(tempPath, path);
 		else {
-			// Linking publishes a fully-written file without replacing a concurrently-created report.
 			linkSync(tempPath, path);
 			unlinkSync(tempPath);
 		}
@@ -291,12 +291,13 @@ export async function saveRunReport(report, { cwd, agentDirectory = getAgentDire
 	const path = join(runDirectory, "report.json");
 	const text = JSON.stringify(valid);
 	return serializeWrite(path, async () => {
-		if (existsSync(path)) {
+		const replaceExisting = existsSync(path);
+		if (replaceExisting) {
 			const existing = readRunReport(cwd, valid.runId, { agentDirectory });
 			if (!existing.report) throw new Error(existing.warning ?? "Existing run report is invalid");
 			assertEvaluationAppendOnly(existing.report, valid);
 		}
-		await atomicWrite(path, text, _testHooks?.afterTempWrite);
+		await atomicWrite(path, text, replaceExisting, _testHooks?.afterTempWrite);
 		return path;
 	});
 }
@@ -308,7 +309,9 @@ export function readRunReport(cwd, runId, { agentDirectory = getAgentDirectory()
 		assertSafeReportDestination(path);
 		const stat = lstatSync(path);
 		if (stat.size > MAX_RUN_REPORT_BYTES) return { report: undefined, warning: "Run report exceeds 4 MiB" };
-		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		let parsed;
+		try { parsed = JSON.parse(readFileSync(path, "utf8")); }
+		catch { return { report: undefined, warning: "Run report is malformed JSON" }; }
 		if (!isRecord(parsed) || parsed.runId !== runId) return { report: undefined, warning: "Run report ID does not match its directory" };
 		try { return { report: validateRunReport(parsed, cwd, agentDirectory), warning: undefined }; }
 		catch (error) {

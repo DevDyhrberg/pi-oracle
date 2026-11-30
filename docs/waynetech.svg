@@ -28,17 +28,61 @@
   <path d="M44 54V38h16m96 0h16v16m0 88v16h-16m-96 0H44v-16M222 76h534" fill="none" stroke="#6f532b" stroke-width="2"/>
 
   <!-- Pixel W with a stepped extrusion. -->
-  <g transform="translate(67.5 70.5) scale(4.5 5)">
+  <g transform="translate(69.75 73) scale(4.5 5)">
     <use href="#wayne-mark" x="1" y="1" fill="#6f431e"/>
     <use href="#wayne-mark" x=".5" y=".5" fill="#a66526"/>
     <use href="#wayne-mark" fill="url(#mark-face)"/>
   </g>
 
-  <g font-family="ui-monospace, Menlo, Consolas, monospace">
-    <text x="222" y="62" fill="#ac8955" font-size="10" letter-spacing="1">WAYNETECH</text>
-    <text x="756" y="62" text-anchor="end" fill="#b8945c" font-size="10" letter-spacing="1">01 / SESSION-REVIEW</text>
-    <text x="222" y="119" fill="#ffebb9" font-size="34" font-weight="700" letter-spacing="1">ORACLE</text>
-    <text x="222" y="153" fill="#ffc66c" font-size="18">&gt; /retro</text>
-  </g>
-  <rect x="319" y="140" width="8" height="14" fill="#ffc66c"/>
+  <!-- Terminal title, one 5 × 7 bitmap glyph per line. -->
+  <path role="img" aria-label="ORACLE" transform="translate(222 92) scale(4)"
+    fill="#ffebb9" stroke="#ffebb9" stroke-width=".5" d="
+    M0 1h1v5h-1z M1 0h3v1h-3z M1 6h3v1h-3z M4 1h1v5h-1z
+    M6 0h4v1h-3v2h3v1h-1v1h-1v-1h-1v3h-1z M9 5h1v1h-1z M10 1h1v2h-1z M10 6h1v1h-1z
+    M12 1h1v2h3v-2h1v6h-1v-3h-3v3h-1z M13 0h3v1h-3z
+    M18 1h1v5h-1z M19 0h4v1h-4z M19 6h4v1h-4z
+    M24 0h1v6h4v1h-5z
+    M30 0h5v1h-4v2h3v1h-3v2h4v1h-5z"/>
+
+  <!-- Header labels, one bitmap glyph per line. -->
+  <path role="img" aria-label="WayneTech" transform="translate(222 55)" fill="#ac8955" d="
+    M0 0h1v5h1v1h-1v1h-1z M2 3h1v2h-1z M3 5h1v-5h1v7h-1v-1h-1z
+    M7 1h1v2h3v-2h1v6h-1v-3h-3v3h-1z M8 0h3v1h-3z
+    M14 0h1v2h-1z M15 2h1v1h-1z M16 3h1v4h-1z M17 2h1v1h-1z M18 0h1v2h-1z
+    M21 0h1v1h1v2h-1v4h-1z M23 3h1v1h-1z M24 4h1v-4h1v7h-1v-1h-1z
+    M28 0h5v1h-4v2h3v1h-3v2h4v1h-5z
+    M35 0h5v1h-2v6h-1v-6h-2z
+    M42 0h5v1h-4v2h3v1h-3v2h4v1h-5z
+    M49 1h1v5h-1z M50 0h4v1h-4z M50 6h4v1h-4z
+    M56 0h1v3h3v-3h1v7h-1v-3h-3v3h-1z"/>
+  <path role="img" aria-label="01 / Session Review" transform="translate(625 55)" fill="#b8945c" d="
+    M0 1h1v5h-1z M1 0h3v1h-3z M1 6h3v1h-3z M2 3h1v1h-1z M4 1h1v5h-1z
+    M8 1h1v-1h1v6h1v1h-3v-1h1v-4h-1z
+    M22 5h1v2h-1z M23 2h1v3h-1z M24 0h1v2h-1z
+    M35 1h1v2h-1z M35 6h4v1h-4z M36 0h4v1h-4z M36 3h3v1h-3z M39 4h1v2h-1z
+    M42 0h5v1h-4v2h3v1h-3v2h4v1h-5z
+    M49 1h1v2h-1z M49 6h4v1h-4z M50 0h4v1h-4z M50 3h3v1h-3z M53 4h1v2h-1z
+    M56 1h1v2h-1z M56 6h4v1h-4z M57 0h4v1h-4z M57 3h3v1h-3z M60 4h1v2h-1z
+    M64 0h3v1h-1v5h1v1h-3v-1h1v-5h-1z
+    M70 1h1v5h-1z M71 0h3v1h-3z M71 6h3v1h-3z M74 1h1v5h-1z
+    M77 0h1v1h1v2h-1v4h-1z M79 3h1v1h-1z M80 4h1v-4h1v7h-1v-1h-1z
+    M85 3h3v1h-3z
+    M91 0h4v1h-3v2h3v1h-1v1h-1v-1h-1v3h-1z M94 5h1v1h-1z M95 1h1v2h-1z M95 6h1v1h-1z
+    M98 0h5v1h-4v2h3v1h-3v2h4v1h-5z
+    M105 0h1v5h-1z M106 5h1v1h-1z M107 6h1v1h-1z M108 5h1v1h-1z M109 0h1v5h-1z
+    M113 0h3v1h-1v5h1v1h-3v-1h1v-5h-1z
+    M119 0h5v1h-4v2h3v1h-3v2h4v1h-5z
+    M126 0h1v5h1v1h-1v1h-1z M128 3h1v2h-1z M129 5h1v-5h1v7h-1v-1h-1z"/>
+
+  <!-- Terminal prompt, one bitmap glyph per line. -->
+  <path role="img" aria-label="&gt; /retro" transform="translate(222 140) scale(2)"
+    fill="#ffc66c" stroke="#ffc66c" stroke-width=".4" d="
+    M0 1h2v1h-2z M0 5h2v1h-2z M2 2h2v1h-2z M2 4h2v1h-2z M4 3h1v1h-1z
+    M13 5h1v2h-1z M14 2h1v3h-1z M15 0h1v2h-1z
+    M18 2h1v1h1v1h-1v3h-1z M20 2h2v1h-2z M22 3h1v1h-1z
+    M24 3h1v1h3v-1h1v2h-4v1h-1z M25 2h3v1h-3z M25 6h4v1h-4z
+    M30 2h1v-2h1v2h2v1h-2v3h-1v-3h-1z M32 6h2v1h-2z M34 5h1v1h-1z
+    M36 2h1v1h1v1h-1v3h-1z M38 2h2v1h-2z M40 3h1v1h-1z
+    M42 3h1v3h-1z M43 2h3v1h-3z M43 6h3v1h-3z M46 3h1v3h-1z"/>
+  <rect x="320" y="140" width="8" height="14" fill="#ffc66c"/>
 </svg>

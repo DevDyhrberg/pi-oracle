@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
 import { RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "../extensions/retro-review.mjs";
 
+Object.defineProperties(process.stdout, { columns: { value: 80, configurable: true }, rows: { value: 24, configurable: true } });
 const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = process.env.PATH.split(delimiter).map((dir) => join(dir, "pi")).find(existsSync);
 let prefix = dirname(realpathSync(bin));
@@ -119,6 +120,7 @@ async function scenario(name, opts = {}) {
 					const targetBlock = prompt.slice(prompt.lastIndexOf("\nCurrent target ("));
 					const baseline = targetBlock.slice(targetBlock.indexOf("):\n") + 3);
 					let afterContent = opts.unchangedDraft ? baseline : opts.action === "Skill" ? `---\nname: ${opts.selectExistingSkill ? "existing-guide" : "missed-trigger"}\ndescription: Respond when the trigger occurs.\n---\n\n# Trigger response\nUse the cited evidence and preserve unrelated workflows.` : opts.action === "tool-plan" ? `# Plan: Respond to the trigger\n\n## Evidence and problem\nThe cited session evidence shows the trigger was missed.\n\n## Scope and non-goals\nPlan only; no implementation or installation.\n\n## Reuse alternatives\nInspect existing repo scripts and dependencies before selecting an approach.\n\n## Tasks and acceptance criteria\n1. Inspect existing behavior; verify an independently testable change.\n\n## Validation and safety\nList happy path, failure cases, credentials and data-safety checks; do not execute this plan.` : `${baseline}${baseline && !baseline.endsWith("\n") ? "\n" : ""}\n## Trigger response\nAct when the trigger occurs.`;
+					if (opts.largeDraft) afterContent = `${baseline}\n${"preview line\n".repeat(800)}`;
 					const draft = { schemaVersion: 1, afterContent, rationale: "The validated session evidence supports this focused preventive change.", evidenceRefs: candidateData.evidenceRefs ?? [], targetBehavior: "Respond when the trigger occurs.", warnings: [] };
 					if (opts.invalidDraft) return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: "assistant", content: [{ type: "text", text: "not json" }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: {}, stopReason: "stop", timestamp: Date.now() }) };
 					if (opts.substituteDraft) draft.targetPath = "/foreign/target";
@@ -193,6 +195,22 @@ async function scenario(name, opts = {}) {
 					if (title === "Retro candidate synthesis in progress" && opts.cancelSynthesis) setTimeout(() => resolve("Cancel scoring"), 0);
 						if (title === "Inspect existing guidance target") return resolve(opts.selectPackagedSkill ? choices.find((choice) => choice.includes("repo/package:fixture-package")) : opts.selectExistingSkill ? choices[0] : choices.at(-1));
 						if (title.startsWith("Guidance inspected:")) return resolve(opts.manualReview ? choices.at(-1) : opts.draft || opts.action === "Check" ? choices[1] : choices[0]);
+						if (title.startsWith("Proposal preview — page ")) {
+							(opts.previewPagesVisited ??= []).push(title.match(/page (\d+\/\d+)/)?.[1]);
+							if (opts.changeAfterPreview) writeFileSync(join(cwd, "AGENTS.md"), "external edit between preview and apply");
+							if (opts.cancelPreview) return resolve(undefined);
+							if (!opts.approveProposal && !opts.visitPreview) return resolve("Decline preview");
+						return resolve(choices.includes("Next page") ? "Next page" : "Finish review");
+						}
+						if (title.startsWith("Final decision —")) {
+							opts.finalDecisionShown = true;
+							if (opts.cancelFinalDecision) return resolve(undefined);
+							if (opts.failApprovalSave && !opts.reportLink) {
+								const reportRelative = [...fileBytes(scenarioAgentDir).keys()].find((path) => path.startsWith("retro/") && path.endsWith("/report.json"));
+								assert.ok(reportRelative); opts.reportPath = join(scenarioAgentDir, reportRelative); opts.reportBytes = readFileSync(opts.reportPath); unlinkSync(opts.reportPath); symlinkSync(primary, opts.reportPath); opts.reportLink = true;
+							}
+							return resolve(opts.approveProposal ? "Apply exact proposal" : "Decline — do not apply");
+						}
 						if (title === "Retro proposal drafting in progress" && opts.cancelDraft) setTimeout(() => resolve("Cancel scoring"), 0);
 					if (title.startsWith("Choose action:") && (opts.action === "inspect-skip" || opts.action === "inspect-cancel")) return resolve(actionSelections++ === 0 ? "Inspect cited evidence" : "Skip");
 					if (title.startsWith("Choose action:") && opts.action === "cancel-action") return resolve(undefined);
@@ -207,7 +225,17 @@ async function scenario(name, opts = {}) {
 					uiOptions.signal.addEventListener("abort", () => resolve(undefined), { once: true });
 				});
 			},
-			confirm: async (_title, _message) => { opts.globalConfirmCalled = true; return opts.globalApproved === true; },
+			confirm: async (title, _message) => {
+				if (title === "Approve exact proposal") {
+					if (opts.failApprovalSave && !opts.reportLink) {
+						const reportRelative = [...fileBytes(scenarioAgentDir).keys()].find((path) => path.startsWith("retro/") && path.endsWith("/report.json"));
+						assert.ok(reportRelative); opts.reportPath = join(scenarioAgentDir, reportRelative); opts.reportBytes = readFileSync(opts.reportPath); unlinkSync(opts.reportPath); symlinkSync(primary, opts.reportPath); opts.reportLink = true;
+					}
+					return opts.approveProposal === true;
+				}
+				if (title === "Agent-assisted check implementation") return opts.approveCheck === true;
+				opts.globalConfirmCalled = true; return opts.globalApproved === true;
+			},
 		},
 	};
 	const runtime = loaded.runtime;
@@ -288,7 +316,7 @@ async function scenario(name, opts = {}) {
 			authAvailable = true;
 			await command.handler(opts.partial || opts.deduplicate ? "" : selected, ctx);
 		}
-		if (!opts.mutateSource) assert.deepEqual(fileBytes(cwd), projectBefore, "Retro inspection and review leave all project artifact bytes unchanged");
+		if (!opts.mutateSource && !opts.changeAfterPreview && !opts.approveProposal) assert.deepEqual(fileBytes(cwd), projectBefore, "Retro inspection and review leave all project artifact bytes unchanged");
 		const agentAfter = fileBytes(scenarioAgentDir);
 		for (const [path, bytes] of agentBefore) assert.equal(agentAfter.get(path), bytes, "pre-existing agent files remain unchanged");
 		if (!opts.saveFailure) assert.ok([...agentAfter.keys()].every((path) => agentBefore.has(path) || (path.startsWith("retro/") && path.endsWith("report.json"))), "new global files are limited to private run reports");
@@ -481,6 +509,46 @@ try {
 	assert.equal(redactedRoundTrip.guidance.find((item) => item.path.endsWith("AGENTS.md")).redacted, true);
 	assert.ok(redactedRoundTrip.guidance.filter((item) => item.candidateId === "missed-trigger").reduce((sum, item) => sum + Buffer.byteLength(item.content), 0) <= 32 * 1024);
 	assert.equal(redactedSecondary.opts.implementationPrompt, undefined);
+	const approvedApply = await scenario("approved-exact-apply", { failed: true, action: "Rule", draft: true, approveProposal: true });
+	const approvedApplyReport = reports.listRunReports(approvedApply.cwd, { agentDirectory: approvedApply.agentDirectory }).reports[0];
+	assert.equal(readFileSync(join(approvedApply.cwd, "AGENTS.md"), "utf8"), approvedApplyReport.proposals[0].afterContent, "approval applies exactly the privately staged content");
+	assert.ok(approvedApplyReport.warnings.some((warning) => warning.startsWith("Applied ")), "apply result is persisted with actual hashes");
+	const badDecisionHash = structuredClone(approvedApplyReport); badDecisionHash.previewDecisions[0].afterHash = "0".repeat(64);
+	assert.throws(() => reports.validateRunReport(badDecisionHash, approvedApply.cwd, approvedApply.agentDirectory), /proposal identity or hashes/);
+	const missingApproval = structuredClone(approvedApplyReport); missingApproval.previewDecisions = missingApproval.previewDecisions.filter((event) => event.decision !== "approved");
+	assert.throws(() => reports.validateRunReport(missingApproval, approvedApply.cwd, approvedApply.agentDirectory), /approval or published outcome/);
+	const mismatchResult = structuredClone(approvedApplyReport); mismatchResult.applyResults[0].status = "published_mismatch"; mismatchResult.applyResults[0].afterHash = createHash("sha256").update("different published bytes").digest("hex");
+	assert.equal(reports.validateRunReport(mismatchResult, approvedApply.cwd, approvedApply.agentDirectory).applyResults[0].status, "published_mismatch");
+	mismatchResult.applyResults[0].afterHash = approvedApplyReport.proposals[0] && createHash("sha256").update(approvedApplyReport.proposals[0].afterContent, "utf8").digest("hex");
+	assert.throws(() => reports.validateRunReport(mismatchResult, approvedApply.cwd, approvedApply.agentDirectory), /approval or published outcome/);
+	const approvedPlan = await scenario("approved-plan-markdown-only", { failed: true, action: "tool-plan", draft: true, approveProposal: true });
+	assert.ok(approvedPlan.notices.some((notice) => notice.text.includes("Applied ")));
+	assert.equal(approvedPlan.opts.implementationPrompt, undefined, "approved tool-plan Markdown is saved without executing an implementation turn");
+	const pagedApply = await scenario("paged-exact-preview", { failed: true, action: "Rule", draft: true, approveProposal: true, largeDraft: true });
+	assert.ok(pagedApply.opts.previewPagesVisited.length > 1 && new Set(pagedApply.opts.previewPagesVisited).size > 1, "long exact preview is navigated page by page before separate approval");
+	const sequenced = await scenario("sequenced-same-file-proposals", { failed: true, action: "Rule", draft: true, conflictingDraft: true, approveProposal: true });
+	const sequencedReport = reports.listRunReports(sequenced.cwd, { agentDirectory: sequenced.agentDirectory }).reports[0];
+	assert.equal(sequencedReport.proposals.length, 2, "second same-file proposal is generated only after the first is applied");
+	assert.equal(sequencedReport.proposals[1].beforeHash, createHash("sha256").update(sequencedReport.proposals[0].afterContent, "utf8").digest("hex"), "second proposal uses fresh post-apply baseline");
+	assert.equal(sequencedReport.previewDecisions.filter((event) => event.decision === "approved").length, 2);
+	assert.equal(sequencedReport.applyResults.filter((result) => result.status === "applied").length, 2);
+	const blockedApprovalSave = await scenario("approval-persistence-failure", { failed: true, action: "Rule", draft: true, approveProposal: true, failApprovalSave: true });
+	assert.ok(!existsSync(join(blockedApprovalSave.cwd, "AGENTS.md")), "approval persistence failure blocks target mutation");
+	assert.ok(blockedApprovalSave.notices.some((notice) => notice.text.includes("remains privately staged")), "approval persistence failure truthfully leaves the draft unapplied");
+	const staleApply = await scenario("stale-apply-between-preview-and-apply", { failed: true, action: "Rule", draft: true, approveProposal: true, changeAfterPreview: true });
+	const staleApplyPath = join(staleApply.cwd, "AGENTS.md");
+	assert.equal(readFileSync(staleApplyPath, "utf8"), "external edit between preview and apply", "external target edit between preview and apply survives");
+	assert.ok(staleApply.notices.some((notice) => /changed/i.test(notice.text)), `stale target blocks the approved write: ${JSON.stringify(staleApply.notices)}`);
+	const cancelledApply = await scenario("cancelled-exact-preview", { failed: true, action: "Rule", draft: true, cancelPreview: true });
+	assert.ok(!existsSync(join(cancelledApply.cwd, "AGENTS.md")), "cancelling exact preview leaves target unchanged");
+	const cancelledFinal = await scenario("cancelled-final-selector", { failed: true, action: "Rule", draft: true, visitPreview: true, cancelFinalDecision: true });
+	const cancelledFinalReport = reports.listRunReports(cancelledFinal.cwd, { agentDirectory: cancelledFinal.agentDirectory }).reports[0];
+	assert.equal(cancelledFinalReport.previewDecisions[0].decision, "cancelled", "Escape at final decision is recorded separately from decline");
+	assert.ok(!existsSync(join(cancelledFinal.cwd, "AGENTS.md")), "Escape at final decision writes nothing");
+	const declinedApply = await scenario("declined-apply", { failed: true, action: "Rule", draft: true, visitPreview: true });
+	const finalDeclinedReport = reports.listRunReports(declinedApply.cwd, { agentDirectory: declinedApply.agentDirectory }).reports[0];
+	assert.equal(finalDeclinedReport.previewDecisions[0].decision, "declined", "explicit final decline is distinct from Escape cancellation");
+	assert.ok(!existsSync(join(declinedApply.cwd, "AGENTS.md")), "declining final selector leaves target absent");
 	const draftedRule = await scenario("drafted-rule", { failed: true, action: "Rule", draft: true, instructionEvidence: true });
 	const draftedRuleReport = reports.listRunReports(draftedRule.cwd, { agentDirectory: draftedRule.agentDirectory }).reports[0];
 	assert.equal(draftedRuleReport.proposals.length, 1, `rule draft is privately persisted: ${JSON.stringify({warnings:draftedRuleReport.warnings,decisions:draftedRuleReport.decisions,notices:draftedRule.notices.map((item)=>item.text),draftPrompt:!!draftedRule.opts.proposalPrompt})}`);
@@ -557,7 +625,12 @@ try {
 	assert.equal(checkReport.proposals.length, 0, "check remains a separate agent-assisted action with no text proposal");
 	assert.ok(checkReport.warnings.some((warning) => warning.includes("no exact staged text preview")));
 	assert.ok(checkToolBoundaries.notices.some((notice) => notice.text.includes("separate approval")));
-	assert.equal(checkToolBoundaries.opts.implementationPrompt, undefined, "check inspection does not start implementation");
+	assert.equal(checkToolBoundaries.opts.implementationPrompt, undefined, "declined separate check approval does not start implementation");
+	const approvedCheck = await scenario("check-separate-approval", { failed: true, action: "Check", approveCheck: true });
+	const approvedCheckReport = reports.listRunReports(approvedCheck.cwd, { agentDirectory: approvedCheck.agentDirectory }).reports[0];
+	assert.equal(approvedCheckReport.previewDecisions[0].decision, "agent_assisted_approved");
+	assert.equal(approvedCheck.opts.implementationPrompt.includes("Check: add or wire a test"), true, "separate check approval launches an agent-assisted implementation turn");
+	assert.ok(approvedCheck.opts.implementationPrompt.includes("no exact-final-diff guarantee"), "agent-assisted check explicitly disclaims an exact final diff");
 	const shutdownAction = await scenario("shutdown-action-dialog", { failed: true, action: "Rule", shutdownActionDialog: true });
 	assert.equal(shutdownAction.opts.implementationPrompt, undefined, "shutdown during an action dialog prevents implementation");
 	const changedAfterSave = await scenario("changed-after-decision-save", { failed: true, action: "Rule", changeAfterDecisionSave: true });

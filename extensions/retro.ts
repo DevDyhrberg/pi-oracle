@@ -19,7 +19,7 @@ import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot, selectEvidence
 import { buildEvaluationPrompt, parseEvaluationResponse, validateEvaluation, RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "./retro-review.mjs";
 import { runRetroModelCall } from "./retro-model";
 import { createRunReport, saveRunReport, findReusableEvaluation } from "./retro-store.mjs";
-import { addCreateTarget, buildProposalPrompt, guidanceInventory, guidanceTargetChoices, inspectGuidance, trustedGuidanceTarget, validateTextProposal } from "./retro-proposals.mjs";
+import { addCreateTarget, applyApprovedProposal, buildProposalPrompt, exactProposalPreview, guidanceInventory, guidanceTargetChoices, inspectGuidance, paginatePreview, readProposalTarget, trustedGuidanceTarget, validateTextProposal } from "./retro-proposals.mjs";
 
 const LATEST_COUNT = 10;
 const MODE_LATEST = "Latest 10 sessions (this repo)";
@@ -223,6 +223,7 @@ function buildImplementationPrompt(accepted: AcceptedItem[], writingForAgentsDir
 	return `# ${accepted.every((a) => a.kind === "tool-plan") ? "Plan accepted retro tools" : "Implement accepted retro items"}
 
 ${writingForAgentsHint}
+${accepted.some((a) => a.kind === "check") ? "A separately approved check action is agent-assisted and has no exact-final-diff guarantee." : ""}
 
 Write only the artifacts below. Do not edit unrelated product code unless an item is explicitly about adding/wiring a lint hook or CI job.
 
@@ -777,6 +778,7 @@ export default function (pi: ExtensionAPI) {
 					Object.assign(report, next);
 					return current();
 				};
+				const persistPreviewDecision = async (event: any, allowCancelled = false) => persistActionUpdate((next) => { next.previewDecisions.push(event); }, allowCancelled);
 			for (const [candidateIndex, candidate] of candidates.entries()) {
 				if (!actionSessionIsCurrent()) break;
 				if (!isExecutableCandidateV2(candidate)) continue;
@@ -843,14 +845,28 @@ export default function (pi: ExtensionAPI) {
 				const outcome = await ctx.ui.select(`Guidance inspected: ${basename(destination)}${blocker ? " — manual review required" : ""}\n\n${truncate(summary, 3_000)}`, ["Already covered — skip", ...(kind === "check" ? ["Check — agent-assisted, separate approval required"] : ["Draft proposal (unapplied)" ]), "Manual review — inspection only"]);
 				if (!actionSessionIsCurrent()) return;
 				if (kind === "check" && outcome === "Check — agent-assisted, separate approval required") {
-					const saved = await persistActionUpdate((next) => { next.warnings.push(`Check remains a separate agent-assisted action for ${destination}; no exact staged text preview exists and separate implementation approval is required.`); next.decisions.push({ candidateId: candidate.id, decision: "accepted" }); });
+					const approved = await ctx.ui.confirm("Agent-assisted check implementation", `Implement this check in repo scope? This is a separate agent-assisted turn, not an exact-final-diff approval. No validation command from session evidence will be executed automatically.\n\n${candidate.title}\n${candidate.change}`);
+					if (!actionSessionIsCurrent()) return;
+					const checkDecision = approved ? "agent_assisted_approved" : "agent_assisted_declined";
+					const saved = await persistActionUpdate((next) => {
+						next.previewDecisions.push({ proposalId: null, candidateId: candidate.id, kind: "check", scope: "repo", path: destination, beforeHash: inspection.snapshots[0].hash, afterHash: null, decision: checkDecision, createdAt: new Date().toISOString() });
+						next.warnings.push(`Check ${approved ? "approved" : "declined"} for separate agent-assisted implementation in repo scope; no exact staged text preview or final-diff guarantee.`);
+						next.decisions.push({ candidateId: candidate.id, decision: approved ? "accepted" : "skipped" });
+					});
 					if (!saved) return;
-					ctx.ui.notify("Check recorded for the separate agent-assisted path. No proposal or implementation was created; the final diff requires separate approval.", "warning");
+					if (!approved) { ctx.ui.notify("Check implementation declined at a separate approval; no implementation started.", "info"); continue; }
+					const item: AcceptedItem = { candidate, kind: "check", scope: "repo", absolutePath: destination };
+					writePolicy = { paths: new Set([destination]), repoRoot: inventory.projectRoot, kind: "check" };
+					try {
+						const errors = await runLoggedTurn(ctx, [item], buildImplementationPrompt([item], undefined));
+					ctx.ui.notify(`Agent-assisted check turn finished with ${errors} tool errors. No exact-final-diff guarantee; review changed paths manually.`, errors ? "warning" : "info");
+					} catch (error) { ctx.ui.notify(`Agent-assisted check turn failed: ${truncate(error instanceof Error ? error.message : String(error), 300)}.`, "error"); }
+					finally { writePolicy = undefined; }
 					continue;
 				}
 				if (outcome === "Draft proposal (unapplied)" && !blocker && kind !== "check") {
 					const snapshot = inspection.snapshots[0];
-					if (report.proposals.some((item: any) => item.targetPath === snapshot.path)) {
+					if (report.proposals.some((item: any) => item.targetPath === snapshot.path && !report.applyResults.some((result: any) => result.proposalId === item.proposalId && result.status === "applied"))) {
 						const message = `Draft blocked for ${destination}: another proposal already targets this canonical file. A fresh baseline is required before sequencing another draft.`;
 						if (!(await persistActionUpdate((next) => { next.warnings.push(message); next.decisions.push({ candidateId: candidate.id, decision: "skipped" }); }))) return;
 						ctx.ui.notify(message, "warning"); continue;
@@ -870,9 +886,82 @@ export default function (pi: ExtensionAPI) {
 						}
 					const saved = await persistActionUpdate((next) => { next.proposals.push(proposal); next.decisions.push({ candidateId: candidate.id, decision: "accepted" }); });
 					if (!saved) return;
-					ctx.ui.notify(`Proposal saved privately for ${destination}. It is unapplied; preview and approval are deferred to Task 11.`, "info");
+					const proposalSnapshot: any = report.guidance.find((item: any) => item.target && item.candidateId === proposal.candidateId && item.path === proposal.targetPath && item.kind === proposal.kind && item.scope === proposal.scope);
+					if (!proposalSnapshot) throw new Error("Captured proposal baseline is unavailable");
+					const capturedBytes = proposal.beforeHash === null ? null : Buffer.from(proposalSnapshot.content, "utf8");
+					const currentBytes = readProposalTarget(proposal.targetPath, scope === "repo" ? inventory.projectRoot : inventory.globalRoot);
+					if ((currentBytes === null ? null : createHash("sha256").update(currentBytes).digest("hex")) !== proposal.beforeHash) throw new Error("Target changed since drafting; create a fresh proposal");
+					const preview = exactProposalPreview(proposal, capturedBytes);
+					const evidenceText = proposal.evidenceRefs.map((ref: string) => {
+						const found = report.sources.flatMap((source) => source.excerpts.map((excerpt) => ({ source, excerpt }))).find(({ excerpt }) => excerpt.ref === ref);
+						if (!found) return `${ref}: unavailable`;
+						try { const event = JSON.parse(found.excerpt.text); return `${found.source.name ?? found.source.sessionId} — ${ref}: ${event.text ?? found.excerpt.text}`; }
+						catch { return `${found.source.name ?? found.source.sessionId} — ${ref}: ${found.excerpt.text}`; }
+					}).join("\n");
+					const previewHeader = `Exact ${proposal.kind} proposal — ${proposal.scope}\nPath: ${preview.path}\nProposal: ${preview.proposalId}\nRationale: ${proposal.rationale}\nEvidence:\n${evidenceText}\nWarnings: ${proposal.warnings.join("; ") || "none"}\nBefore SHA-256: ${preview.beforeHash ?? "absent"}\nAfter SHA-256: ${preview.afterHash}`;
+					const terminal = { columns: process.stdout.columns || Number(process.env.COLUMNS), rows: process.stdout.rows || Number(process.env.LINES) };
+					const pages = paginatePreview(`${previewHeader}\n\n${preview.diff}`, terminal);
+					const visited = new Set<number>();
+					let page = 0, reviewDecision: "reviewed" | "declined" | "cancelled" = "reviewed";
+					while (true) {
+						if ((process.stdout.columns || Number(process.env.COLUMNS)) !== terminal.columns || (process.stdout.rows || Number(process.env.LINES)) !== terminal.rows) throw new Error("Terminal resized during proposal review; restart the preview at the new size");
+						visited.add(page);
+						const choices = [...(page < pages.length - 1 ? ["Next page"] : []), ...(page > 0 ? ["Previous page"] : []), ...(visited.size === pages.length ? ["Finish review"] : []), "Decline preview"];
+						const choice = await ctx.ui.select(`Proposal preview — page ${page + 1}/${pages.length}\n\n${pages[page]}`, choices);
+						if (!actionSessionIsCurrent()) { reviewDecision = "cancelled"; break; }
+						if (!choice) { reviewDecision = "cancelled"; break; }
+						if (choice === "Decline preview") { reviewDecision = "declined"; break; }
+						if (choice === "Next page") page = Math.min(page + 1, pages.length - 1);
+						else if (choice === "Previous page") page = Math.max(0, page - 1);
+						else if (choice === "Finish review" && visited.size === pages.length) break;
+					}
+					const previewEventBase = { proposalId: preview.proposalId, candidateId: proposal.candidateId, kind: proposal.kind, scope: preview.scope, path: preview.path, beforeHash: preview.beforeHash, afterHash: preview.afterHash, createdAt: new Date().toISOString() };
+					if (reviewDecision === "reviewed") {
+						if ((process.stdout.columns || Number(process.env.COLUMNS)) !== terminal.columns || (process.stdout.rows || Number(process.env.LINES)) !== terminal.rows) throw new Error("Terminal resized during proposal review; restart the preview at the new size");
+						const finalChoice = await ctx.ui.select(`Final decision — no write unless explicitly selected\n${preview.path}\nProposal ${preview.proposalId}`, ["Decline — do not apply", "Apply exact proposal"]);
+						if (!actionSessionIsCurrent()) return;
+						if (!finalChoice) reviewDecision = "cancelled";
+						else if (finalChoice !== "Apply exact proposal") reviewDecision = "declined";
+					}
+					if (reviewDecision !== "reviewed") {
+						const savedDecision = await persistPreviewDecision({ ...previewEventBase, decision: reviewDecision }, reviewDecision === "cancelled");
+						if (!savedDecision) return;
+						ctx.ui.notify(`Proposal ${reviewDecision}; target was not changed.`, "info");
+						continue;
+					}
+					const approval = { proposalId: preview.proposalId, path: preview.path, scope: preview.scope, beforeHash: preview.beforeHash, afterHash: preview.afterHash };
+					const approved = await persistActionUpdate((next) => {
+						next.previewDecisions.push({ ...previewEventBase, decision: "approved" });
+						next.warnings.push(`User approved exact proposal ${approval.proposalId} for ${approval.path} (${approval.scope}); before ${approval.beforeHash ?? "absent"}, after ${approval.afterHash}.`);
+					});
+					if (!approved) return;
+					try {
+						const result = await applyApprovedProposal(proposal, approval, { roots: { repo: inventory.projectRoot, global: inventory.globalRoot }, afterWrite: async (applied: any) => {
+							const status = !applied.verified ? "published_unverified" : applied.matchesApprovedContent ? "applied" : "published_mismatch";
+							const event = { proposalId: proposal.proposalId, candidateId: proposal.candidateId, kind: proposal.kind, scope: proposal.scope, path: applied.path, beforeHash: applied.beforeHash, afterHash: applied.afterHash, changedPaths: [applied.path], status, appliedAt: new Date().toISOString() };
+							report.applyResults.push(event); report.warnings.push(status === "applied" ? `Applied ${applied.path}; before ${applied.beforeHash ?? "absent"}; after ${applied.afterHash}.` : `Write occurred at ${applied.path}, but final bytes ${status === "published_mismatch" ? "did not match the approved proposal" : "could not be verified"}; before ${applied.beforeHash ?? "absent"}; observed after hash ${applied.afterHash ?? "unavailable"}.`); report.updatedAt = new Date().toISOString();
+							try { await saveRunReport(report, { cwd: ctx.cwd }); } catch (error) { event.status = "file_changed_result_not_saved"; throw error; }
+						} });
+						ctx.ui.notify(result.saved ? `Applied ${result.path}; before ${result.beforeHash ?? "absent"}, after ${result.afterHash}.` : (result.message ?? `File changed; result not saved: ${result.path}.`), result.saved ? "info" : result.resultSaved ? "warning" : "error");
+						if (!result.saved) return;
+					} catch (error) {
+						const event = { proposalId: proposal.proposalId, candidateId: proposal.candidateId, kind: proposal.kind, scope: proposal.scope, path: proposal.targetPath, beforeHash: proposal.beforeHash, afterHash: null, changedPaths: [], status: "blocked", appliedAt: new Date().toISOString() };
+						report.applyResults.push(event);
+						try { report.updatedAt = new Date().toISOString(); await saveRunReport(report, { cwd: ctx.cwd }); } catch { /* The original apply error remains the most truthful user-facing status. */ }
+						ctx.ui.notify(`Proposal was not published: ${truncate(error instanceof Error ? error.message : String(error), 300)}.`, "warning");
+					}
+
 					} catch (error) {
 						if (sessionClosing || ctx.sessionManager.getSessionId() !== runSessionId) return;
+						const staged: any = report.proposals.find((item: any) => item.candidateId === candidate.id);
+						if (staged) {
+							if (!report.previewDecisions.some((event: any) => event.proposalId === staged.proposalId)) {
+								const event = { proposalId: staged.proposalId, candidateId: staged.candidateId, kind: staged.kind, scope: staged.scope, path: staged.targetPath, beforeHash: staged.beforeHash, afterHash: createHash("sha256").update(staged.afterContent, "utf8").digest("hex"), decision: "blocked", createdAt: new Date().toISOString() };
+								try { if (!(await persistPreviewDecision(event))) return; } catch { /* Proposal remains safely staged; target is untouched. */ }
+							}
+							ctx.ui.notify(`Proposal remains privately staged but was not applied; exact preview or approval was unavailable for ${destination}: ${truncate(error instanceof Error ? error.message : String(error), 300)}.`, "warning");
+							continue;
+						}
 						const message = `${workflow.signal.aborted ? "Proposal cancelled" : "Proposal blocked"} for ${destination}: ${truncate(error instanceof Error ? error.message : String(error), 300)}. No proposal or accepted decision was saved.`;
 						if (workflow.signal.aborted) {
 						try { if (!(await persistActionUpdate((next) => { next.warnings.push(message); next.decisions.push({ candidateId: candidate.id, decision: "cancelled" }); }, true))) return; }

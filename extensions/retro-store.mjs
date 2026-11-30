@@ -13,18 +13,21 @@ import { isProposalKindCompatible, textProposalId, validateSkillFrontmatter } fr
 /** @typedef {{sourceId:string,sessionId:string,familyId:string,name?:string,path:string|null,cwd:string|null,leafId:string|null,cutoff:{entryId:string|null,line:number|null,byteLength:number|null,capturedAt:string},fingerprint:string,warnings:string[],selectionVersion:string,availableRefs:{ref:string}[],excerpts:{ref:string,text:string}[],omissionAccounting?:{omittedEventCount:number,omittedCharCount:number,accounting:Record<string,unknown>}}} StoredSource */
 /** @typedef {{schemaVersion:2,runId:string,projectKey:string,createdAt:string,updatedAt:string,status:RunStatus,sources:StoredSource[],evaluations:SessionEvaluation[],scoringErrors:unknown[],candidates:unknown[],decisions:unknown[],guidance:unknown[],proposals:unknown[],outcomes:unknown[],followups:unknown[],warnings:unknown[],usage:unknown,reuseProvenance:{sourceId:string,runId:string,originalSourceId:string}[]}} RunReportV2 */
 /** @typedef {Omit<RunReportV2,"schemaVersion"|"reuseProvenance"> & {schemaVersion:1}} RunReportV1 */
-/** @typedef {RunReportV1|RunReportV2} StoredRunReport */
+/** @typedef {Omit<RunReportV2,"schemaVersion"> & {schemaVersion:3,previewDecisions:any[],applyResults:any[]}} RunReportV3 */
+/** @typedef {RunReportV1|RunReportV2|RunReportV3} StoredRunReport */
 /** @typedef {{report:StoredRunReport,warning:undefined}|{report:undefined,warning:string}} ReadRunReportResult */
 /** @typedef {{reports:StoredRunReport[],warnings:string[]}} ListedRunReports */
 
 /** POSIX mode bits enforce private storage; Windows ACLs are controlled by the host account and are not set here. */
-export const RUN_REPORT_VERSION = 2;
+/** @type {3} */
+export const RUN_REPORT_VERSION = 3;
 export const MAX_RUN_REPORT_BYTES = 4 * 1024 * 1024;
 export const MAX_CITED_EXCERPTS_PER_SOURCE = 24_000;
 export const MAX_STORED_MANIFEST_BYTES = 4_000;
 const MAX_LISTED_RUNS = 1_000;
 const REPORT_FIELDS_V1 = ["schemaVersion", "runId", "projectKey", "createdAt", "updatedAt", "status", "sources", "evaluations", "scoringErrors", "candidates", "decisions", "guidance", "proposals", "outcomes", "followups", "warnings", "usage"];
 const REPORT_FIELDS_V2 = [...REPORT_FIELDS_V1, "reuseProvenance"];
+const REPORT_FIELDS_V3 = [...REPORT_FIELDS_V2, "previewDecisions", "applyResults"];
 const STATUSES = new Set(["scoring", "review_ready", "partial", "cancelled", "failed", "complete"]);
 const SECRET_KEY = /^(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password)$/i;
 const SECRET_TEXT = /-----BEGIN (?:OPENSSH |RSA |DSA |EC )?PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+\/-]+=*/i;
@@ -96,12 +99,12 @@ function isUuid(value) {
 	return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
-/** @param {string} cwd @param {{agentDirectory?:string,now?:string|Date}} [options] @returns {RunReportV2} */
+/** @param {string} cwd @param {{agentDirectory?:string,now?:string|Date}} [options] @returns {RunReportV3} */
 export function createRunReport(cwd, { agentDirectory = getAgentDirectory(), now = new Date() } = {}) {
 	const timestamp = (now instanceof Date ? now : new Date(now)).toISOString();
 	return {
 		schemaVersion: RUN_REPORT_VERSION, runId: randomUUID(), projectKey: projectKeyFor(cwd, agentDirectory), createdAt: timestamp, updatedAt: timestamp,
-		status: "scoring", sources: [], evaluations: [], scoringErrors: [], candidates: [], decisions: [], guidance: [], proposals: [], outcomes: [], followups: [], warnings: [], usage: {}, reuseProvenance: [],
+		status: "scoring", sources: [], evaluations: [], scoringErrors: [], candidates: [], decisions: [], guidance: [], proposals: [], outcomes: [], followups: [], warnings: [], usage: {}, reuseProvenance: [], previewDecisions: [], applyResults: [],
 	};
 }
 
@@ -127,8 +130,9 @@ function assertJsonSafe(value, label) {
 /** Validate without changing legacy bytes or inventing v2 provenance. @param {unknown} raw @param {string} cwd @param {string} [agentDirectory] @returns {StoredRunReport} */
 export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()) {
 	if (!isRecord(raw)) throw new Error("Invalid run report fields");
-	if (![1, RUN_REPORT_VERSION].includes(raw.schemaVersion)) throw new Error("Unsupported run report version");
-	if (Object.keys(raw).length !== (raw.schemaVersion === 1 ? REPORT_FIELDS_V1 : REPORT_FIELDS_V2).length || Object.keys(raw).some((key) => !(raw.schemaVersion === 1 ? REPORT_FIELDS_V1 : REPORT_FIELDS_V2).includes(key))) throw new Error("Invalid run report fields");
+	if (![1, 2, RUN_REPORT_VERSION].includes(raw.schemaVersion)) throw new Error("Unsupported run report version");
+	const reportFields = raw.schemaVersion === 1 ? REPORT_FIELDS_V1 : raw.schemaVersion === 2 ? REPORT_FIELDS_V2 : REPORT_FIELDS_V3;
+	if (Object.keys(raw).length !== reportFields.length || Object.keys(raw).some((key) => !reportFields.includes(key))) throw new Error("Invalid run report fields");
 	const report = /** @type {Record<string, any>} */ (raw);
 	if (!isUuid(report.runId) || report.projectKey !== projectKeyFor(cwd, agentDirectory) || !isoDate(report.createdAt) || !isoDate(report.updatedAt) || !STATUSES.has(report.status)) throw new Error("Invalid run report identity or status");
 	for (const field of ["sources", "evaluations", "scoringErrors", "candidates", "decisions", "guidance", "proposals", "outcomes", "followups", "warnings"]) if (!Array.isArray(report[field])) throw new Error(`Run report ${field} must be an array`);
@@ -221,8 +225,28 @@ export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()
 		if (!target || !compatibleKind || !baselineMatches || proposal.proposalId !== textProposalId(proposal) || !decisions.has(proposal.candidateId) || report.decisions.find((/** @type {any} */ item) => item.candidateId === proposal.candidateId)?.decision !== "accepted" || target.truncated || target.omitted || target.unreadable || target.oversized || target.redacted || !target.writable) throw new Error("Proposal does not match its accepted identity and complete inspected baseline");
 		proposalIds.add(proposal.proposalId); assertJsonSafe(proposal, "Text proposal");
 	}
+	if (report.schemaVersion === 3) {
+		if (!Array.isArray(report.previewDecisions) || !Array.isArray(report.applyResults) || report.previewDecisions.length > 1_000 || report.applyResults.length > 1_000) throw new Error("Invalid preview/apply event collections");
+		const previewIds = new Set();
+		for (const event of report.previewDecisions) {
+			if (!isRecord(event) || Object.keys(event).some((key) => !["proposalId", "candidateId", "kind", "scope", "path", "beforeHash", "afterHash", "decision", "createdAt"].includes(key)) || typeof event.candidateId !== "string" || !candidates.has(event.candidateId) || !["rule", "skill", "tool-plan", "check"].includes(event.kind) || !["repo", "global"].includes(event.scope) || typeof event.path !== "string" || !isAbsolute(event.path) || (event.beforeHash !== null && (typeof event.beforeHash !== "string" || !/^[a-f0-9]{64}$/i.test(event.beforeHash))) || (event.afterHash !== null && (typeof event.afterHash !== "string" || !/^[a-f0-9]{64}$/i.test(event.afterHash))) || !["approved", "declined", "cancelled", "blocked", "agent_assisted_approved", "agent_assisted_declined"].includes(event.decision) || !isoDate(event.createdAt)) throw new Error("Invalid structured preview decision");
+			if (event.kind === "check" ? event.proposalId !== null || event.afterHash !== null || candidates.get(event.candidateId)?.implementation !== "check" || event.scope !== "repo" : typeof event.proposalId !== "string" || !proposalIds.has(event.proposalId) || !report.proposals.some((/** @type {any} */ item) => item.proposalId === event.proposalId && item.candidateId === event.candidateId && item.kind === event.kind && item.scope === event.scope && item.targetPath === event.path && item.beforeHash === event.beforeHash && createHash("sha256").update(item.afterContent, "utf8").digest("hex") === event.afterHash)) throw new Error("Preview decision does not match proposal identity or hashes");
+			const identity = `${event.proposalId ?? event.candidateId}:${event.decision}`;
+			if (previewIds.has(identity)) throw new Error("Duplicate structured preview decision");
+			previewIds.add(identity); assertJsonSafe(event, "Preview decision");
+		}
+		const applyIds = new Set();
+		for (const event of report.applyResults) {
+			if (!isRecord(event) || Object.keys(event).some((key) => !["proposalId", "candidateId", "kind", "scope", "path", "beforeHash", "afterHash", "changedPaths", "status", "appliedAt"].includes(key)) || typeof event.proposalId !== "string" || !proposalIds.has(event.proposalId) || typeof event.candidateId !== "string" || !candidates.has(event.candidateId) || !["rule", "skill", "tool-plan"].includes(event.kind) || !["repo", "global"].includes(event.scope) || typeof event.path !== "string" || !isAbsolute(event.path) || (event.beforeHash !== null && (typeof event.beforeHash !== "string" || !/^[a-f0-9]{64}$/i.test(event.beforeHash))) || (event.afterHash !== null && (typeof event.afterHash !== "string" || !/^[a-f0-9]{64}$/i.test(event.afterHash))) || !Array.isArray(event.changedPaths) || event.changedPaths.some((path) => typeof path !== "string" || !isAbsolute(path)) || !["applied", "file_changed_result_not_saved", "published_mismatch", "published_unverified", "blocked"].includes(event.status) || !isoDate(event.appliedAt)) throw new Error("Invalid structured apply result");
+			const proposal = report.proposals.find((/** @type {any} */ item) => item.proposalId === event.proposalId);
+			const expectedAfterHash = proposal && createHash("sha256").update(proposal.afterContent, "utf8").digest("hex");
+			const approval = report.previewDecisions.some((/** @type {any} */ decision) => decision.proposalId === event.proposalId && decision.candidateId === event.candidateId && decision.kind === event.kind && decision.scope === event.scope && decision.path === event.path && decision.beforeHash === event.beforeHash && decision.afterHash === expectedAfterHash && decision.decision === "approved");
+			if (!proposal || proposal.candidateId !== event.candidateId || proposal.kind !== event.kind || proposal.scope !== event.scope || proposal.targetPath !== event.path || proposal.beforeHash !== event.beforeHash || applyIds.has(event.proposalId) || (event.status === "blocked" ? event.changedPaths.length !== 0 : event.changedPaths.length !== 1 || event.changedPaths[0] !== event.path || (!["published_unverified", "file_changed_result_not_saved"].includes(event.status) && !event.afterHash)) || (event.status !== "blocked" && !approval) || (event.status === "applied" && event.afterHash !== expectedAfterHash) || (event.status === "published_mismatch" && event.afterHash === expectedAfterHash) || (event.status === "published_unverified" && event.afterHash !== null)) throw new Error("Apply result does not match proposal approval or published outcome");
+			applyIds.add(event.proposalId); assertJsonSafe(event, "Apply result");
+		}
+	}
 	for (const field of ["outcomes", "followups"]) if (report[field].length) throw new Error(`Run report ${field} must remain empty until its owning validator is available`);
-	if (report.schemaVersion === 2 && (!Array.isArray(report.reuseProvenance) || report.reuseProvenance.some((item) => !isRecord(item) || Object.keys(item).some((key) => !["sourceId", "runId", "originalSourceId"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || !isUuid(item.runId) || typeof item.originalSourceId !== "string" || item.originalSourceId !== item.sourceId || !report.evaluations.some(/** @param {any} evaluation */ (evaluation) => evaluation.sourceId === item.sourceId)) || new Set(report.reuseProvenance.map((item) => item.sourceId)).size !== report.reuseProvenance.length)) throw new Error("Invalid reuse provenance");
+	if (report.schemaVersion >= 2 && (!Array.isArray(report.reuseProvenance) || report.reuseProvenance.some((item) => !isRecord(item) || Object.keys(item).some((key) => !["sourceId", "runId", "originalSourceId"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || !isUuid(item.runId) || typeof item.originalSourceId !== "string" || item.originalSourceId !== item.sourceId || !report.evaluations.some(/** @param {any} evaluation */ (evaluation) => evaluation.sourceId === item.sourceId)) || new Set(report.reuseProvenance.map((item) => item.sourceId)).size !== report.reuseProvenance.length)) throw new Error("Invalid reuse provenance");
 	for (const item of report.scoringErrors) {
 		if (!isRecord(item) || Object.keys(item).some((key) => !["sourceId", "code", "message"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || typeof item.code !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(item.code) || typeof item.message !== "string" || !item.message || item.message.length > 500) throw new Error("Invalid scoring error metadata");
 	}

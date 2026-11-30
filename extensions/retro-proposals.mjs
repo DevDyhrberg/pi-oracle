@@ -1,7 +1,8 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { createHash } from "node:crypto";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { createHash, randomUUID } from "node:crypto";
+import { generateUnifiedPatch, parseFrontmatter, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 export const GUIDANCE_LIMITS = Object.freeze({ inventory: 100, contentBytes: 32 * 1024, fileBytes: 64 * 1024 });
 export const PROPOSAL_LIMITS = Object.freeze({ contentBytes: 64 * 1024, promptBytes: 96 * 1024, prose: 2_000 });
@@ -45,6 +46,140 @@ export function isProposalKindCompatible(candidate, kind) {
 /** @param {any} proposal */
 export function textProposalId(proposal) {
  return `proposal_${sha256(JSON.stringify([proposal.candidateId, proposal.kind, proposal.scope, proposal.targetPath, proposal.beforeHash, proposal.afterContent])).slice(0, 24)}`;
+}
+
+const MAX_APPLY_BYTES = 64 * 1024;
+/** Read only an inspected text target, with symlink/hardlink and byte-size guards. @param {string} path @param {string} root */
+export function readProposalTarget(path, root) {
+ path = resolve(path); root = resolve(root);
+ if (!inside(root, path)) throw new Error("Target escapes approved scope");
+ assertSafeTargetParents(path, root, true);
+ try {
+  const beforeStat = lstatSync(path);
+  if (beforeStat.isSymbolicLink() || !beforeStat.isFile() || beforeStat.nlink !== 1 || beforeStat.size > MAX_APPLY_BYTES) throw new Error("Unsafe or oversized proposal target");
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+   const opened = fstatSync(fd);
+   if (!opened.isFile() || opened.nlink !== 1 || opened.size > MAX_APPLY_BYTES) throw new Error("Unsafe or oversized proposal target");
+   const buffer = Buffer.alloc(MAX_APPLY_BYTES + 1); const count = readSync(fd, buffer, 0, buffer.length, 0);
+   if (count > MAX_APPLY_BYTES || count !== opened.size || fstatSync(fd).size !== opened.size) throw new Error("Proposal target changed or exceeds 64 KiB while being read");
+   return buffer.subarray(0, count);
+  } finally { closeSync(fd); }
+ } catch (error) { if ((/** @type {NodeJS.ErrnoException} */ (error)).code === "ENOENT") return null; throw error; }
+}
+/** Complete exact text diff, fail closed for binary or summary-only output. @param {any} proposal @param {Buffer|null} before */
+export function exactProposalPreview(proposal, before) {
+ if (!proposal || proposal.proposalId !== textProposalId(proposal) || (before === null ? null : sha256(before)) !== proposal.beforeHash) throw new Error("Proposal baseline is stale or invalid");
+ const beforeText = before?.toString("utf8") ?? "";
+ if ((before && (!Buffer.from(beforeText, "utf8").equals(before) || beforeText.includes("\0"))) || !isUnicodeText(proposal.afterContent) || proposal.afterContent.includes("\0")) throw new Error("Binary or invalid Unicode text cannot be shown as an exact diff");
+ const afterHash = sha256(Buffer.from(proposal.afterContent, "utf8"));
+ if (afterHash === proposal.beforeHash) throw new Error("Unchanged proposals do not have a reviewable diff");
+ const diff = generateUnifiedPatch(resolve(proposal.targetPath), beforeText, proposal.afterContent, 3);
+ const lines = diff.split("\n"), firstHunk = lines.findIndex((line) => line.startsWith("@@ "));
+ if (!diff || firstHunk < 0 || !lines.slice(firstHunk + 1).some((line) => line.startsWith("+") || line.startsWith("-")) || Buffer.byteLength(diff, "utf8") > 2 * 1024 * 1024) throw new Error("Complete exact diff is unavailable");
+ return { proposalId: proposal.proposalId, path: resolve(proposal.targetPath), scope: proposal.scope, beforeHash: proposal.beforeHash, afterHash, diff, complete: true };
+}
+/** Escape characters that terminals or renderers can hide, normalize, or interpret. @param {string} text @param {number} [width] */
+export function renderPreviewText(text, width = 60) {
+ return text.split("\n").flatMap((line) => {
+  const visible = [...line].map((character) => {
+   if (character === "\\") return "\\\\";
+   const code = character.codePointAt(0) ?? 0;
+   if (character === "␠" || character === "⇥" || character === "↳" || character === "<" || character === ">" || character === " ") return `<U+${code.toString(16).toUpperCase().padStart(4, "0")}>`;
+   if (character === "\t") return "⇥";
+   return /[\p{Cc}\p{Cf}\p{Zs}\p{Zl}\p{Zp}]/u.test(character) ? `<U+${code.toString(16).toUpperCase().padStart(4, "0")}>` : character;
+  }).join("");
+  return wrapTextWithAnsi(visible, width).map((row, index) => index ? `↳ ${row}` : row);
+ }).join("\n");
+}
+/** Render within the current terminal and reserve rows for Pi's selector chrome. @param {string} text @param {{columns?:number,rows?:number}|undefined} terminal */
+export function paginatePreview(text, terminal) {
+ const { columns, rows } = terminal ?? {};
+ if (typeof columns !== "number" || typeof rows !== "number" || !Number.isSafeInteger(columns) || !Number.isSafeInteger(rows) || columns < 50 || rows < 24) throw new Error("Terminal dimensions are unavailable or too small for a complete preview");
+ const content = renderPreviewText(text, columns - 10).split("\n");
+ const rowsPerPage = rows - 18;
+ if (rowsPerPage < 1 || content.some((line) => visibleWidth(line) > columns - 8)) throw new Error("Complete preview display cannot be guaranteed in this terminal");
+ const pages = [];
+ for (let index = 0; index < content.length; index += rowsPerPage) pages.push(content.slice(index, index + rowsPerPage).join("\n"));
+ return pages.length ? pages : [""];
+}
+/** @param {string} text */
+function isUnicodeText(text) {
+ for (let index = 0; index < text.length; index++) {
+  const code = text.charCodeAt(index);
+  if (code >= 0xD800 && code <= 0xDBFF) { const next = text.charCodeAt(++index); if (!(next >= 0xDC00 && next <= 0xDFFF)) return false; }
+  else if (code >= 0xDC00 && code <= 0xDFFF) return false;
+ }
+ return true;
+}
+/** Use Pi's exported file mutation queue across the whole bounded read/check/write window. This is not an OS lock: external processes can race after the final check. @param {any} proposal @param {any} approval @param {{roots:Record<string,string>,beforeWrite?:()=>void|Promise<void>,beforeVerify?:()=>void|Promise<void>,afterWrite?: (result:any)=>void|Promise<void>}} options */
+export async function applyApprovedProposal(proposal, approval, { roots, beforeWrite = () => {}, beforeVerify = () => {}, afterWrite = () => {} }) {
+ const path = resolve(proposal.targetPath), root = resolve(roots[proposal.scope]);
+ return withFileMutationQueue(path, async () => {
+  if (proposal.proposalId !== textProposalId(proposal) || approval?.proposalId !== proposal.proposalId || approval.path !== path || approval.scope !== proposal.scope || approval.beforeHash !== proposal.beforeHash || approval.afterHash !== sha256(Buffer.from(proposal.afterContent, "utf8")) || !inside(root, path)) throw new Error("Approval does not match proposal identity");
+  const checkPath = () => {
+   assertSafeTargetParents(path, root, true);
+   const bytes = readProposalTarget(path, root);
+   if ((bytes === null ? null : sha256(bytes)) !== approval.beforeHash) throw new Error("Target changed after preview");
+   let mode = 0o600;
+   if (bytes !== null) mode = lstatSync(path).mode & 0o777;
+   return { bytes, mode };
+  };
+  let { bytes, mode } = checkPath();
+  await beforeWrite();
+  ({ bytes, mode } = checkPath());
+  if (bytes === null) createSafeParents(dirname(path), root);
+  const temp = join(dirname(path), `.retro-${randomUUID()}.tmp`); let fd, published = false;
+  try {
+   fd = openSync(temp, "wx", 0o600); writeFileSync(fd, proposal.afterContent, "utf8"); fsyncSync(fd); closeSync(fd); fd = undefined;
+   if (bytes !== null) chmodSync(temp, mode);
+   const now = readProposalTarget(path, root);
+   if ((now === null ? null : sha256(now)) !== approval.beforeHash) throw new Error("Target changed immediately before write");
+   if (bytes === null) { linkSync(temp, path); published = true; unlinkSync(temp); }
+   else { renameSync(temp, path); published = true; }
+  } catch (error) {
+   if (fd !== undefined) closeSync(fd);
+   try { unlinkSync(temp); } catch {}
+   if (!published) throw error;
+  }
+  /** @type {Buffer|null|undefined} */ let actual;
+  /** @type {unknown} */ let verificationError;
+  try { await beforeVerify(); actual = readProposalTarget(path, root); }
+  catch (error) { verificationError = error; }
+  const verified = !verificationError && actual !== null && actual !== undefined;
+  const afterHash = verified && actual ? sha256(actual) : null;
+  const result = { changed: true, path, beforeHash: approval.beforeHash, afterHash, matchesApprovedContent: verified && afterHash === approval.afterHash, verified };
+  let persistenceError;
+  try { await afterWrite(result); } catch (error) { persistenceError = error; }
+  const resultSaved = !persistenceError;
+  const saved = verified && result.matchesApprovedContent && resultSaved;
+  /** @param {unknown} error */ const reason = (error) => error instanceof Error ? error.message : String(error);
+  let message;
+  if (!verified) message = `File changed; final state could not be verified${verificationError ? ` (${reason(verificationError)})` : ` at ${path}`}; apply result ${resultSaved ? "was saved" : `was not saved (${reason(persistenceError)})`}`;
+  else if (!result.matchesApprovedContent) message = `File changed; final state was verified but does not match the approved proposal at ${path} (expected ${approval.afterHash}, found ${afterHash}); apply result ${resultSaved ? "was saved" : `was not saved (${reason(persistenceError)})`}`;
+  else if (!resultSaved) message = `File changed; final state was verified and matches the approved proposal, but apply result was not saved (${reason(persistenceError)})`;
+  return { ...result, resultSaved, saved, ...(message ? { message } : {}) };
+ });
+}
+/** @param {string} path @param {string} root @param {boolean} allowMissing */
+function assertSafeTargetParents(path, root, allowMissing) {
+ const rootStat = lstatSync(root);
+ if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || realpathSync(root) !== root || !inside(root, path) || !inside(root, dirname(path))) throw new Error("Unsafe approved scope root or target");
+ let current = root;
+ for (const part of dirname(path).slice(root.length).split(sep).filter(Boolean)) {
+  current = join(current, part);
+  try { const stat = lstatSync(current); if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Unsafe target parent"); }
+  catch (error) { if (!allowMissing || (/** @type {NodeJS.ErrnoException} */ (error)).code !== "ENOENT") throw error; return; }
+ }
+}
+/** @param {string} parent @param {string} root */
+function createSafeParents(parent, root) {
+ let current = root;
+ for (const part of parent.slice(root.length).split(sep).filter(Boolean)) {
+  current = join(current, part);
+  try { mkdirSync(current, { mode: 0o700 }); } catch (error) { if ((/** @type {NodeJS.ErrnoException} */ (error)).code !== "EEXIST") throw error; }
+  const stat = lstatSync(current); if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Unsafe target parent");
+ }
 }
 /** @param {Buffer|string} bytes */
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");

@@ -59,12 +59,15 @@ try {
 	const legacyCwd = join(temp, "projects", "legacy"); mkdirSync(legacyCwd, { recursive: true });
 	const legacySeed = createRunReport(legacyCwd, { agentDirectory }); legacySeed.sources.push({ ...structuredClone(source), cwd: legacyCwd }); legacySeed.evaluations.push(evaluation);
 	const legacyPath = await saveRunReport(legacySeed, { cwd: legacyCwd, agentDirectory });
-	const legacyReport = { ...legacySeed, schemaVersion: 1 }; delete legacyReport.reuseProvenance;
+	const legacyReport = { ...legacySeed, schemaVersion: 1 }; delete legacyReport.reuseProvenance; delete legacyReport.previewDecisions; delete legacyReport.applyResults;
 	const legacyBytes = JSON.stringify(legacyReport); writeFileSync(legacyPath, legacyBytes);
 	const loadedLegacy = readRunReport(legacyCwd, legacySeed.runId, { agentDirectory });
 	assert.equal(loadedLegacy.report.schemaVersion, 1, "version-1 reports remain readable");
 	assert.ok(!("reuseProvenance" in loadedLegacy.report), "legacy reports do not gain fabricated v2 provenance");
 	assert.equal(readFileSync(legacyPath, "utf8"), legacyBytes, "reading a legacy report preserves its bytes");
+	const version2Report = { ...legacySeed, schemaVersion: 2 }; delete version2Report.previewDecisions; delete version2Report.applyResults;
+	writeFileSync(legacyPath, JSON.stringify(version2Report));
+	assert.equal(readRunReport(legacyCwd, legacySeed.runId, { agentDirectory }).report.schemaVersion, 2, "version-2 reports remain readable after the v3 event extension");
 	const oldSelectionCwd=join(temp,"projects","old-selection"); mkdirSync(oldSelectionCwd,{recursive:true});
 	const oldSelectionReport=createRunReport(oldSelectionCwd,{agentDirectory});
 	const oldSelectionSource={...structuredClone(source),cwd:oldSelectionCwd,selectionVersion:"2"};

@@ -81,6 +81,12 @@ const input = { systemPrompt: "Only analyze supplied evidence.", userPrompt: "Ev
 	await rejectsCode(runRetroModelCall(noModel.ctx, input), "model-unavailable");
 	const noAuth = makeContext(() => { throw new Error("must not stream"); }, { registry: { hasConfiguredAuth: () => false } });
 	await rejectsCode(runRetroModelCall(noAuth.ctx, input), "auth-unavailable");
+	const abortDuringAuthController = new AbortController();
+	const abortDuringAuth = makeContext(() => { throw new Error("must not stream after auth abort"); }, {
+		registry: { hasConfiguredAuth: () => { abortDuringAuthController.abort(); return true; } },
+	});
+	await rejectsCode(runRetroModelCall(abortDuringAuth.ctx, { ...input, signal: abortDuringAuthController.signal }), "aborted");
+	assert.equal(abortDuringAuth.calls.length, 0);
 	const preflightController = new AbortController();
 	const preflight = makeContext(() => makeStream(response()), { registry: { hasConfiguredAuth: () => { throw new Error("api_key=fixture-auth-secret"); } } });
 	const preflightResources = await trackResources(preflightController.signal, () => runRetroModelCall(preflight.ctx, { ...input, signal: preflightController.signal }));
@@ -99,6 +105,22 @@ const input = { systemPrompt: "Only analyze supplied evidence.", userPrompt: "Ev
 	const preAborted = makeContext(() => { throw new Error("must not stream"); });
 	await rejectsCode(runRetroModelCall(preAborted.ctx, { ...input, signal: controller.signal }), "aborted");
 	assert.equal(preAborted.calls.length, 0);
+	const setupAbortController = new AbortController();
+	let returnCalls = 0, nextCalls = 0, resultCalls = 0;
+	const setupAbort = makeContext(() => {
+		setupAbortController.abort();
+		return {
+			[Symbol.asyncIterator]: () => ({
+				next() { nextCalls++; return Promise.resolve({ done: true }); },
+				return() { returnCalls++; return Promise.resolve({ done: true }); },
+			}),
+			result() { resultCalls++; return Promise.resolve(response()); },
+		};
+	});
+	await rejectsCode(runRetroModelCall(setupAbort.ctx, { ...input, signal: setupAbortController.signal }), "aborted");
+	assert.equal(returnCalls, 1);
+	assert.equal(nextCalls, 0);
+	assert.equal(resultCalls, 0);
 }
 
 // Provider failure text is deliberately not surfaced; usage and output remain provider-reported.
@@ -164,6 +186,27 @@ for (const [name, completion, code] of [
 	await rejectsCode(runRetroModelCall(ignoredAbort.ctx, { ...input, deadlineMs: 10 }), "deadline");
 	assert.equal(deadlineSignal.aborted, true);
 	resolveLate(response()); // A late provider result is safely ignored.
+}
+
+// Deadline checks use elapsed time as well as the timer, so fast streams cannot outrun a delayed timer callback.
+{
+	const originalNow = performance.now;
+	let clock = 0, nextCalls = 0, resultCalls = 0;
+	Object.defineProperty(performance, "now", { configurable: true, value: () => clock });
+	try {
+		const { ctx } = makeContext(() => ({
+			[Symbol.asyncIterator]: () => ({
+				next: async () => { nextCalls++; clock = 10; return { done: false, value: { type: "text_delta", delta: "late" } }; },
+				return: async () => ({ done: true }),
+			}),
+			result() { resultCalls++; return Promise.resolve(response()); },
+		}));
+		await rejectsCode(runRetroModelCall(ctx, { ...input, deadlineMs: 10 }), "deadline");
+		assert.equal(nextCalls, 1);
+		assert.equal(resultCalls, 0);
+	} finally {
+		Object.defineProperty(performance, "now", { configurable: true, value: originalNow });
+	}
 }
 
 // A provider that ignores abort and iterator.return may still deliver an event after timeout; consumption must stop.

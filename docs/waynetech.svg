@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="196" viewBox="0 0 800 196">
+  <title>WayneTech terminal: Oracle</title>
+  <defs>
+    <pattern id="scanlines" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path d="M0 0h4v1H0z" fill="#ffc66c" opacity=".06"/>
+    </pattern>
+    <linearGradient id="mark-face" x2="0%" y2="100%">
+      <stop stop-color="#ffda8a"/>
+      <stop offset="1" stop-color="#df9238"/>
+    </linearGradient>
+    <path id="wayne-mark" d="M0 0h3v3h1v2h1v2h1V5h1V3h3v2h1v2h1V5h1V3h1V0h3v3h-1v2h-1v2h-1v3h-4V8H9V6H8v2H7v2H3V7H2V5H1V3H0z"/>
+  </defs>
+
+  <rect x="1" y="1" width="798" height="194" rx="10" fill="#16130e" stroke="#6f532b" stroke-width="2"/>
+  <rect x="2" y="2" width="796" height="192" rx="9" fill="url(#scanlines)"/>
+  <path d="M44 54V38h16m96 0h16v16m0 88v16h-16m-96 0H44v-16M222 76h534" fill="none" stroke="#6f532b" stroke-width="2"/>
+
+  <!-- Pixel W with a stepped extrusion. -->
+  <g transform="translate(67.5 70.5) scale(4.5 5)">
+    <use href="#wayne-mark" x="1" y="1" fill="#6f431e"/>
+    <use href="#wayne-mark" x=".5" y=".5" fill="#a66526"/>
+    <use href="#wayne-mark" fill="url(#mark-face)"/>
+  </g>
+
+  <g font-family="ui-monospace, Menlo, Consolas, monospace">
+    <text x="222" y="62" fill="#ffc66c" font-size="14" font-weight="700" letter-spacing="3">WAYNETECH</text>
+    <text x="756" y="62" text-anchor="end" fill="#b8945c" font-size="13" letter-spacing="2">MODULE 01</text>
+    <text x="222" y="119" fill="#ffebb9" font-size="34" font-weight="700" letter-spacing="1">ORACLE</text>
+    <text x="222" y="153" fill="#ffc66c" font-size="18">&gt; /retro</text>
+  </g>
+  <rect x="319" y="140" width="8" height="14" fill="#ffc66c"/>
+</svg>

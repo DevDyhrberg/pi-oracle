@@ -208,8 +208,9 @@ export function validateCandidateSynthesis(raw, sources) {
 			return found;
 		});
 		if (new Set(input.observationRefs.map((ref) => `${ref.sourceId}/${ref.evaluationId}/${ref.observationId}`)).size !== resolved.length) throw new Error("Duplicate observation provenance");
+		const candidateEvidenceRefs = /** @type {string[]} */ (input.evidenceRefs);
 		const allowed = new Set(resolved.flatMap(({ observation }) => observation.evidenceRefs));
-		if (input.evidenceRefs.some((ref) => typeof ref !== "string" || !allowed.has(ref)) || new Set(input.evidenceRefs).size !== input.evidenceRefs.length || resolved.some(({ observation }) => observation.rootCause !== input.rootCause)) throw new Error("Candidate evidence or cause does not match cited observations");
+		if (candidateEvidenceRefs.some((ref) => typeof ref !== "string" || !allowed.has(ref)) || new Set(candidateEvidenceRefs).size !== candidateEvidenceRefs.length || resolved.some(({ observation }) => observation.rootCause !== input.rootCause || !candidateEvidenceRefs.some((ref) => observation.evidenceRefs.includes(ref)))) throw new Error("Candidate evidence or cause does not match every cited observation");
 		const sessions = new Set(); const families = new Set(); const origins = new Set(); const limitations = [];
 		for (const { source } of resolved) {
 			const citedOrigins = input.evidenceRefs.flatMap((ref) => source.evidenceOrigins?.[ref] ?? []);

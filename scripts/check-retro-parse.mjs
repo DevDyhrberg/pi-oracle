@@ -99,6 +99,11 @@ const omittedObservationCandidate = { ...toolPlan, observationRefs: [{ sourceId:
 try { validateCandidateSynthesis({ schemaVersion: 2, candidates: [omittedObservationCandidate] }, oneRow.sources); throw new Error("omitted observation should be rejected"); } catch (error) { if (error.message === "omitted observation should be rejected") throw error; }
 const grouped = validateCandidateSynthesis({ schemaVersion: 2, candidates: [{ ...toolPlan, observationRefs: groupingSources.map((source) => ({ sourceId: source.sourceId, evaluationId: source.evaluationId, observationId: "repeat" })), evidenceRefs: ["ref1", "ref2", "ref3"], rootCause: "missed_trigger", hypothesis: "Trigger may not be salient.", targetBehavior: "Run the documented check when the trigger occurs." }] }, groupingSources);
 if (grouped.candidates[0].recurrence.distinctSessions !== 3 || grouped.candidates[0].recurrence.distinctFamilies !== 3) throw new Error("recurrence must be derived from distinct supplied sources");
+const evidenceOmittedObservation = structuredClone(groupingSources.slice(0, 2));
+try {
+	validateCandidateSynthesis({ schemaVersion: 2, candidates: [{ ...toolPlan, observationRefs: evidenceOmittedObservation.map((source) => ({ sourceId: source.sourceId, evaluationId: source.evaluationId, observationId: "repeat" })), evidenceRefs: ["ref1"], rootCause: "missed_trigger", hypothesis: null, targetBehavior: "Respond to the trigger." }] }, evidenceOmittedObservation);
+	throw new Error("every observation must contribute cited evidence");
+} catch (error) { if (error.message === "every observation must contribute cited evidence") throw error; }
 const similarCauses = structuredClone(groupingSources.slice(0, 2)); similarCauses[1].observations[0].rootCause = "unknown";
 const separated = validateCandidateSynthesis({ schemaVersion: 2, candidates: [
 	{ ...toolPlan, id: "missed-trigger", title: "Repeated correction", observationRefs: [{ sourceId: "s1", evaluationId: "eval1", observationId: "repeat" }], evidenceRefs: ["ref1"], rootCause: "missed_trigger", hypothesis: "Trigger may be unclear.", targetBehavior: "Recognize the trigger." },

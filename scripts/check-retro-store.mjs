@@ -209,7 +209,7 @@ try {
 	await assert.rejects(() => saveRunReport(transcript, { cwd, agentDirectory }));
 	for (const field of ["candidates", "decisions", "guidance", "proposals", "outcomes", "followups"]) {
 		const invalid = structuredClone(report); invalid[field] = [{ unvalidated: true }];
-		const expected = field === "candidates" ? /Invalid persisted candidate/ : field === "decisions" ? /Invalid candidate decision/ : field === "guidance" ? /Invalid current guidance inspection snapshot/ : /must remain empty/;
+		const expected = field === "candidates" ? /Invalid persisted candidate/ : field === "decisions" ? /Invalid candidate decision/ : field === "guidance" ? /Invalid current guidance inspection snapshot/ : field === "proposals" ? /Invalid stored text proposal/ : /must remain empty/;
 		await assert.rejects(() => saveRunReport(invalid, { cwd, agentDirectory }), expected);
 	}
 	const invalidScoringError = structuredClone(report); invalidScoringError.scoringErrors = [{ unvalidated: true }];

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addCreateTarget, guidanceInventory, guidanceTargetChoices, inspectGuidance, trustedGuidanceTarget, GUIDANCE_LIMITS } from "../extensions/retro-proposals.mjs";
+import { addCreateTarget, buildProposalPrompt, guidanceInventory, guidanceTargetChoices, inspectGuidance, isProposalKindCompatible, trustedGuidanceTarget, validateSkillFrontmatter, validateTextProposal, GUIDANCE_LIMITS } from "../extensions/retro-proposals.mjs";
 import { createRunReport, readRunReport, saveRunReport } from "../extensions/retro-store.mjs";
 
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "retro-guidance-")));
@@ -153,6 +153,59 @@ try {
  await saveRunReport(redactionReport, { cwd: repo, agentDirectory: reportAgent });
  assert.equal(readRunReport(repo, redactionReport.runId, { agentDirectory: reportAgent }).report.guidance[1].content, "", "redacted secondary snapshot persists privately");
 
+ const draftSnapshot = { ...missing, kind: "rule", scope: "repo", path: join(repo, "AGENTS.md"), hash: hash(Buffer.from("# Existing unrelated section\\nKeep me.")), missing: false, sourceBytes: Buffer.byteLength("# Existing unrelated section\\nKeep me."), content: "# Existing unrelated section\\nKeep me.", candidateId: "candidate", writable: true };
+ const draftCandidate = { id: "candidate", implementation: "rule", evidenceRefs: ["ev_valid"], evidence: "Observed", why: "Impact", change: "Improve", targetBehavior: "Desired" };
+ const proposalJson = JSON.stringify({ schemaVersion: 1, afterContent: "# Existing unrelated section\\nKeep me.\\n\\n## Focused rule\\nAct on the trigger.", rationale: "Evidence supports this focused addition.", evidenceRefs: ["ev_valid"], targetBehavior: "Act on the trigger.", warnings: [] });
+ const proposal = validateTextProposal(proposalJson, draftCandidate, draftSnapshot, new Set(["ev_valid"]));
+ assert.equal(proposal.beforeHash, draftSnapshot.hash);
+ assert.equal(proposal.targetPath, draftSnapshot.path);
+ assert.throws(() => validateTextProposal(proposalJson.replace('"afterContent":', '"targetPath":"/foreign","afterContent":'), draftCandidate, draftSnapshot, new Set(["ev_valid"])), /fields/);
+ assert.throws(() => validateTextProposal(proposalJson.replace("ev_valid", "ev_invented"), draftCandidate, draftSnapshot, new Set(["ev_valid"])), /citations/);
+ assert.throws(() => validateTextProposal(JSON.stringify({schemaVersion:1,afterContent:"x".repeat(65*1024),rationale:"r",evidenceRefs:["ev_valid"],targetBehavior:"b",warnings:[]}), draftCandidate, draftSnapshot, new Set(["ev_valid"])), /limits/);
+ assert.throws(() => buildProposalPrompt(draftCandidate, { ...draftSnapshot, truncated:true }, ""), /complete writable baseline/);
+ const skillSnapshot = { ...draftSnapshot, kind:"skill" };
+ const skillCandidate = { ...draftCandidate, implementation:"skill" };
+ assert.throws(() => validateTextProposal(JSON.stringify({schemaVersion:1,afterContent:"No metadata",rationale:"r",evidenceRefs:["ev_valid"],targetBehavior:"b",warnings:[]}), skillCandidate, skillSnapshot, new Set(["ev_valid"])), /frontmatter/);
+ const skillPath = join(repo, ".pi", "skills", "candidate", "SKILL.md");
+ const validMultiline = `---
+name: candidate
+description: |
+  Explain the workflow in detail.
+  Describe when to use it.
+---
+
+Skill body.`;
+ assert.equal(validateSkillFrontmatter(validMultiline, skillPath), true, "Pi YAML parsing accepts valid multiline descriptions");
+ const invalidFrontmatter = [
+  `---
+name: candidate
+description: [broken
+---
+body`,
+  `---
+name: candidate
+---
+body`,
+  `---
+name: candidate
+description: '   '
+---
+body`,
+  `---
+name: candidate
+description: 42
+---
+body`,
+  `---
+name: other
+description: valid
+---
+body`,
+ ];
+ for (const invalid of invalidFrontmatter) assert.equal(validateSkillFrontmatter(invalid, skillPath), false, `invalid skill metadata rejected: ${invalid}`);
+ const flexibleCandidate = { implementation:"rule-or-skill", recommended:"rule" };
+ assert.equal(isProposalKindCompatible(flexibleCandidate, "rule"), true);
+ assert.equal(isProposalKindCompatible(flexibleCandidate, "skill"), true, "explicitly selected non-recommended skill remains valid");
  const before = readdirSync(repo, { recursive: true }).sort();
  assert.throws(() => inspectGuidance(inventory, [selected.path]), /ambiguous/);
  const inspected = inspectGuidance(inventory, [join(repo, "AGENTS.md"), { path: selected.path, scope: selected.scope, origin: selected.origin }, join(repo, "package.json")]);

@@ -29,7 +29,7 @@
 
   <g font-family="ui-monospace, Menlo, Consolas, monospace">
     <text x="222" y="62" fill="#ffc66c" font-size="14" font-weight="700" letter-spacing="3">WAYNETECH</text>
-    <text x="756" y="62" text-anchor="end" fill="#b8945c" font-size="13" letter-spacing="2">01 / SESSION REVIEW</text>
+    <text x="756" y="62" text-anchor="end" fill="#b8945c" font-size="13" letter-spacing="2">01 / SESSION-REVIEW</text>
     <text x="222" y="119" fill="#ffebb9" font-size="34" font-weight="700" letter-spacing="1">ORACLE</text>
     <text x="222" y="153" fill="#ffc66c" font-size="18">&gt; /retro</text>
   </g>

@@ -19,6 +19,7 @@ import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot, selectEvidence
 import { buildEvaluationPrompt, parseEvaluationResponse, validateEvaluation, RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "./retro-review.mjs";
 import { runRetroModelCall } from "./retro-model";
 import { createRunReport, saveRunReport, findReusableEvaluation } from "./retro-store.mjs";
+import { addCreateTarget, guidanceInventory, guidanceTargetChoices, inspectGuidance, trustedGuidanceTarget } from "./retro-proposals.mjs";
 
 const LATEST_COUNT = 10;
 const MODE_LATEST = "Latest 10 sessions (this repo)";
@@ -797,20 +798,45 @@ export default function (pi: ExtensionAPI) {
 				}
 				const scope: "global" | "repo" = scopeChoice === SCOPE_GLOBAL ? "global" : "repo";
 				if (scope === "global") {
-					const approved = await ctx.ui.confirm("Approve global change", `Allow agent-assisted ${kind} implementation in global scope? The exact diff is not preapproved.`);
+					const approved = await ctx.ui.confirm("Approve global guidance scope", `Allow inspection and target selection for ${kind} guidance in global scope? This does not authorize drafting or writing.`);
 					if (!actionSessionIsCurrent()) return;
 					if (!approved) { if (!(await saveDecision(candidate.id, "skipped"))) return; continue; }
 				}
-				const accepted = [{ candidate, kind: kind as RetroKind, scope, absolutePath: destinationPath(candidate, kind as RetroKind, scope, ctx.cwd, agentDirectory) }];
-				if (!(await saveDecision(candidate.id, "accepted"))) return;
+				const inventory = guidanceInventory({ cwd: ctx.cwd, agentDirectory, systemPromptOptions: ctx.getSystemPromptOptions() });
+				let destination = destinationPath(candidate, kind as RetroKind, scope, inventory.projectRoot, inventory.globalRoot);
+				let selectedTargetEntry: ReturnType<typeof trustedGuidanceTarget> | undefined;
+				if (kind === "skill") {
+					const existing = inventory.entries.filter((entry) => entry.kind === "skill" && entry.scope === scope).sort((a, b) => {
+						const topicWords = new Set(`${candidate.title} ${candidate.evidence} ${candidate.change}`.toLowerCase().match(/[a-z0-9-]{3,}/g) ?? []);
+						const score = (entry: { path: string; metadata?: { name?: string; description?: string } }) => ([entry.path, entry.metadata?.name, entry.metadata?.description].filter(Boolean).join(" ").toLowerCase().match(/[a-z0-9-]{3,}/g) ?? []).reduce((total, word) => total + Number(topicWords.has(word)), 0);
+						return score(b) - score(a);
+					});
+					const choices = guidanceTargetChoices(existing);
+					const createLabel = `Create new skill: ${candidate.id}`;
+					const choice = await ctx.ui.select("Inspect existing guidance target", [...choices.keys(), createLabel]);
+					if (!choice || !actionSessionIsCurrent()) { if (!(await saveDecision(candidate.id, "cancelled"))) return; continue; }
+					const selected = choices.get(choice);
+					if (selected) {
+						selectedTargetEntry = trustedGuidanceTarget(inventory, selected.path, scope, selected.origin);
+						destination = selectedTargetEntry.path;
+					}
+				}
+				let target = selectedTargetEntry ?? inventory.entries.find((entry) => entry.path === destination && entry.scope === scope);
+				if (!target) target = addCreateTarget(inventory, destination, kind === "check" ? "package-scripts" : kind as "skill" | "rule" | "tool-plan", scope);
+				target.selectedTarget = true;
+				const inspectEntries = inventory.entries.filter((entry) => entry.scope === scope && (entry.kind === "rule" || (kind === "check" && entry.kind === "package-scripts") || (kind === "tool-plan" && entry.kind === "tool-plan" && basename(entry.path) === `${candidate.id}.md`)));
+				const inspection = inspectGuidance(inventory, [target, ...inspectEntries], { candidateId: candidate.id, scopeApproved: scope === "global" });
+				report.guidance.push(...inspection.snapshots);
+				report.warnings.push(...inspection.warnings);
+				report.updatedAt = new Date().toISOString();
+				try { await saveRunReport(report, { cwd: ctx.cwd }); } catch { ctx.ui.notify("Guidance inspection could not be saved privately; results are unsaved and no implementation action is available.", "error"); return; }
+				const blocker = inspection.snapshots.find((snapshot) => (snapshot.originalPath ?? snapshot.path) === target.path && (snapshot.unreadable || snapshot.oversized || snapshot.truncated || snapshot.omitted || snapshot.redacted || !snapshot.writable));
+				const summary = inspection.snapshots.map((snapshot) => `${snapshot.path} [${snapshot.scope}/${snapshot.origin}] ${snapshot.missing ? "missing" : snapshot.unreadable ? "unreadable" : snapshot.omitted ? "omitted" : `SHA-256 ${snapshot.hash ?? "unavailable"}${snapshot.truncated ? " (truncated)" : ""}`}\n${truncate(snapshot.content, 600) || "(no readable content)"}`).join("\n\n");
+				const outcome = await ctx.ui.select(`Guidance inspected: ${basename(destination)}${blocker ? " — manual review required" : ""}\n\n${truncate(summary, 3_000)}`, ["Already covered — skip", "Manual review — inspection only"]);
 				if (!actionSessionIsCurrent()) return;
-				const plans = kind === "tool-plan" ? new Set(accepted.map((item) => safePlanPath(item.absolutePath, ctx.cwd))) : undefined;
-				planPaths = plans;
-				writePolicy = { paths: plans ?? new Set(accepted.map((item) => safePlanPath(item.absolutePath, ctx.cwd))), kind: kind as RetroKind, ...(kind === "check" ? { repoRoot: resolve(ctx.cwd) } : {}) };
-				writtenPlans = new Set();
-				try { await runLoggedTurn(ctx, accepted, buildImplementationPrompt(accepted, writingForAgentsDir)); }
-				catch (error) { ctx.ui.notify(`Agent-assisted implementation did not complete: ${error instanceof Error ? error.message : String(error)}`, "error"); }
-				finally { planPaths = undefined; writePolicy = undefined; }
+				if (outcome === "Manual review — inspection only" || blocker) report.warnings.push(`Manual review required for ${destination}${blocker ? ` (${blocker.unreadable ? "unreadable" : blocker.oversized ? "oversized" : blocker.omitted ? "omitted at the content cap" : blocker.truncated ? "truncated at the content cap" : blocker.redacted ? "sensitive content redacted" : "inspect-only resource"})` : " (user selected manual review)"}.`);
+				if (!(await saveDecision(candidate.id, outcome ? "skipped" : "cancelled"))) return;
+				ctx.ui.notify(blocker ? `Inspection saved; manual review required for ${destination}. No implementation was started.` : outcome === "Manual review — inspection only" ? `Manual review requested for ${destination}; inspection saved. No implementation was started.` : "Inspection saved; candidate skipped. No implementation was started.", blocker ? "warning" : "info");
 			}
 			if (report.decisions.length && actionSessionIsCurrent()) { report.updatedAt = new Date().toISOString(); await saveRunReport(report, { cwd: ctx.cwd }); }
 			} finally {

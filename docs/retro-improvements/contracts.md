@@ -159,7 +159,7 @@ Cache key: source fingerprint + rubric hash + prompt version + selection version
 
 ### GuidanceSnapshot
 
-`id`, canonical `path`, `kind`, `scope`, `hash`, bounded `content`, `truncated`, `capturedAt`, `provenance`.
+`id`, canonical `path`, optional `originalPath` (the original alias when it differs from the canonical inspected path), `kind`, `scope`, `scopeApproved`, `origin`, `candidateId`, `target`, `hash` (SHA-256 of readable source bytes, or null when unavailable), `sourceBytes`, bounded `content`, `truncated`, `omitted`, `redacted`, `capturedAt`, `provenance`, `missing`, `unreadable`, `oversized`, and `writable`. `origin` retains the trusted Pi resource origin or identifies a known location/candidate-created target. `scopeApproved` is true only after explicit user approval for global scope. `target` identifies the exact selected destination, including an absent create target. `provenance: "current-inspection"` is never historical evidence. Content is capped at 32 KiB per candidate; unreadable, oversized, redacted, and byte-cap omissions remain explicit.
 
 Kinds: rule, skill, package-scripts, or tool-plan. Provenance distinguishes historical evidence from current inspection. Current contents are proposal context, not evidence of past noncompliance.
 

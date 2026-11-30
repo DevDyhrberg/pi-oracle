@@ -63,6 +63,7 @@ export async function runRetroModelCall(ctx: ModelCallContext, input: ModelCallO
 	let configuredAuth: boolean;
 	try { configuredAuth = registry.hasConfiguredAuth(model); }
 	catch { throw new RetroModelError("auth-unavailable", "Could not verify configured authentication for the active model."); }
+	if (input.signal?.aborted) throw new RetroModelError("aborted", "Model request was cancelled.");
 	if (!configuredAuth) throw new RetroModelError("auth-unavailable", "No configured authentication is available for the active model.");
 	if (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < 1 || !Number.isSafeInteger(model.maxTokens) || model.maxTokens < 1) throw new RetroModelError("unsupported-api", "The active model does not expose valid context and output limits; refusing to transmit an unbounded Retro request.");
 	const promptBytes = Buffer.byteLength(input.systemPrompt, "utf8") + Buffer.byteLength(input.userPrompt, "utf8");
@@ -74,6 +75,8 @@ export async function runRetroModelCall(ctx: ModelCallContext, input: ModelCallO
 	const controller = new AbortController();
 	let rejectInterruption!: (error: RetroModelError) => void;
 	const interrupted = new Promise<never>((_resolve, reject) => { rejectInterruption = reject; });
+	// The provider setup can throw after synchronously aborting the caller, before Promise.race subscribes.
+	void interrupted.catch(() => {});
 	let settled = false;
 	let interruption: RetroModelError | undefined;
 	const interrupt = (code: "aborted" | "deadline", reason: string) => {
@@ -85,23 +88,30 @@ export async function runRetroModelCall(ctx: ModelCallContext, input: ModelCallO
 	};
 	const onAbort = () => interrupt("aborted", "Model request was cancelled.");
 	input.signal?.addEventListener("abort", onAbort, { once: true });
+	const deadlineAt = performance.now() + deadlineMs;
 	const timer = setTimeout(() => interrupt("deadline", "Model request exceeded its deadline."), deadlineMs);
+	const checkDeadline = () => {
+		if (!interruption && performance.now() >= deadlineAt) interrupt("deadline", "Model request exceeded its deadline.");
+		if (interruption) throw interruption;
+	};
 	let iterator: AsyncIterator<import("@earendil-works/pi-ai").AssistantMessageEvent> | undefined;
 	try {
+		checkDeadline();
 		const stream = registry.streamSimple(model, {
 			systemPrompt: input.systemPrompt,
 			messages: [{ role: "user", content: input.userPrompt, timestamp: Date.now() }],
 			tools: [],
 		}, { signal: controller.signal, maxTokens: Math.min(model.maxTokens, RETRO_MODEL_LIMITS.outputTokens), cacheRetention: "none", disableContinuation: true });
 		iterator = stream[Symbol.asyncIterator]();
+		checkDeadline();
 		const consume = async () => {
 			let collectedBytes = 0;
 			while (true) {
-				if (interruption) throw interruption;
+				checkDeadline();
 				let next: IteratorResult<import("@earendil-works/pi-ai").AssistantMessageEvent>;
 				try { next = await iterator!.next(); }
 				catch (error) { if (interruption) throw interruption; throw error; }
-				if (interruption) throw interruption;
+				checkDeadline();
 				if (next.done) break;
 				if (next.value.type === "text_delta") {
 					collectedBytes += Buffer.byteLength(next.value.delta, "utf8");
@@ -111,9 +121,11 @@ export async function runRetroModelCall(ctx: ModelCallContext, input: ModelCallO
 					}
 				}
 			}
+			checkDeadline();
 			return stream.result();
 		};
 		const message = await Promise.race([consume(), interrupted]);
+		checkDeadline();
 		settled = true;
 		const stopError = completionError(message);
 		if (stopError) throw stopError;
@@ -128,6 +140,7 @@ export async function runRetroModelCall(ctx: ModelCallContext, input: ModelCallO
 			stopStatus: "stop",
 		};
 	} catch (error) {
+		if (interruption) throw interruption;
 		if (error instanceof RetroModelError) throw error;
 		if (input.signal?.aborted) throw new RetroModelError("aborted", "Model request was cancelled.");
 		// Provider error text can contain credentials or request payloads; do not surface it.

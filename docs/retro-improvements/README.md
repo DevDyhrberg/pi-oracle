@@ -48,7 +48,7 @@ The initial Git commit (`4b73a88`) already contains work for tasks 01–08. The 
 | 03 | [Bounded evidence](tasks/03-bounded-evidence.md) — **complete** | 02 | Sequence-preserving selection and reference-only expansion |
 | 04 | [Evaluation contract](tasks/04-evaluation-contract.md) — **complete** | 01 | Versioned rubrics, validated results, citation checks |
 | 05 | [Isolated model calls](tasks/05-isolated-model-calls.md) — **complete** | 01 | Tool-free model calls with cancellation and limits |
-| 06 | [Local report storage](tasks/06-local-report-storage.md) | 04 | Atomic, versioned, private run reports |
+| 06 | [Local report storage](tasks/06-local-report-storage.md) — **complete** | 04 | Atomic, versioned, private run reports |
 | 07 | [Per-session scoring](tasks/07-per-session-scoring.md) | 03, 04, 05, 06 | Scoring flow reachable from `/retro` |
 | 08 | [Root-cause candidates](tasks/08-root-cause-candidates.md) | 07 | Provenance-backed grouped findings and existing action types |
 | 09 | [Guidance inspection](tasks/09-guidance-inspection.md) | 08 | Bounded current guidance and explicit historical uncertainty |
@@ -68,6 +68,8 @@ The initial Git commit (`4b73a88`) already contains work for tasks 01–08. The 
 **Task 04 completion receipt:** Reviewed `task-04-evaluation-contract` against `b1afa0f`. Changed `extensions/retro-review.mjs` and `scripts/check-retro-review.mjs`. The evaluation parser preserves literal backticks inside JSON strings, accepts one complete object in plain or fenced JSON (including an unclosed fence), and rejects arrays and multiple payloads. Evaluation schema, rubric and prompt versions, legacy candidate parsing, and `/retro` orchestration are unchanged. The review and parser fixtures, `npm run typecheck`, `npm run check`, and `git diff --check` passed. No live model was called. Task 06 can start once 04 is integrated; 07 still depends on 05 and 06.
 
 **Task 05 completion receipt:** Reviewed `task-05-isolated-model-calls` against `036f834`. Changed `extensions/retro-model.ts` and `scripts/check-retro-model.mjs`; contracts and `/retro` orchestration are unchanged. The fixtures cover tool-free context, unchanged session state, bounded output and reported usage, distinct model/auth/provider errors, invalid completions, and cleanup without surfacing provider error text. Cancellation during auth prevents dispatch; a stream returned after synchronous cancellation is closed without polling; monotonic deadline checks reject late completions even if the timer is delayed. The strict model fixtures, a separate synchronous abort-and-throw check, `npm run typecheck`, `npm run check`, and `git diff --check main` passed. No live provider was called. Task 06 can proceed independently; Task 07 still needs both 05 and 06 integrated.
+
+**Task 06 completion receipt:** Reviewed `task-06-local-report-storage` against `036f834`. Changed `extensions/retro-store.mjs` and `scripts/check-retro-store.mjs`; report contracts and `/retro` orchestration are unchanged. First publication now rejects a concurrent creation, preserves the competing report, and removes the temporary file. Malformed JSON yields a generic read/list warning without quoting the report. Both regressions, the existing store fixtures, `npm run typecheck`, `npm run check`, and `git diff --check main` passed. No live model was called. Task 07 can start after 05 and 06 are integrated.
 
 ### Scheduling
 

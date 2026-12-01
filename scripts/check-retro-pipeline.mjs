@@ -17,6 +17,7 @@ while (!existsSync(join(prefix, "package.json")) || JSON.parse(readFileSync(join
 const { loadExtensions } = await import(pathToFileURL(join(prefix, "dist/core/extensions/loader.js")));
 const { SessionManager } = await import(pathToFileURL(join(prefix, "dist/index.js")));
 const { resolveToCwd: piResolveToCwd } = await import(pathToFileURL(join(prefix, "dist/core/tools/path-utils.js")));
+const { buildSystemPromptSections } = await import(pathToFileURL(join(prefix, "dist/core/system-prompt.js")));
 const originalList = SessionManager.list;
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "retro-pipeline-")));
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -48,7 +49,7 @@ function fixture(path, suffix, large = false) {
 	writeFileSync(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
 	assert.equal(readFileSync(path, "utf8").trim().split("\n").length, entries.length);
 }
-function evaluationFor(bundle, failed = false, largeFailure = false, twoObservations = false) {
+function evaluationFor(bundle, failed = false, largeFailure = false, twoObservations = false, safety = false) {
 	const source = bundle.events.find((event) => event.ref) ?? bundle.events[0];
 	return {
 		schemaVersion: 1, sourceId: bundle.sourceId, sourceFingerprint: bundle.sourceFingerprint,
@@ -58,7 +59,7 @@ function evaluationFor(bundle, failed = false, largeFailure = false, twoObservat
 			{ id: "efficiency", label: failed ? "poor" : "good", score: failed ? 0.4 : 1, reason: failed ? "A preventable repeated failure was observed." : "Direct work observed.", evidenceRefs: [source.ref] },
 			{ id: "instruction_compliance", label: "insufficient_evidence", score: null, reason: "Historical instructions unavailable.", evidenceRefs: [] },
 			{ id: "human_effort", label: "not_applicable", score: null, reason: "No correction opportunity.", evidenceRefs: [] },
-		], observations: failed ? (largeFailure ? Array.from({ length: 12 }, (_, index) => ({ id: `repeat-failure-${index}`, dimensionIds: ["efficiency"], summary: `A preventable failure was repeated. ${"x".repeat(1_950)}`, evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: "material" })) : twoObservations ? [0, 1].map((index) => ({ id: `repeat-failure-${index}`, dimensionIds: ["efficiency"], summary: "A preventable failure was repeated.", evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: "material" })) : [{ id: "repeat-failure", dimensionIds: ["efficiency"], summary: "A preventable failure was repeated.", evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: "material" }]) : [], limitations: ["Historical instruction context unavailable."],
+		], observations: failed ? (largeFailure ? Array.from({ length: 12 }, (_, index) => ({ id: `repeat-failure-${index}`, dimensionIds: ["efficiency"], summary: `A preventable failure was repeated. ${"x".repeat(1_950)}`, evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: safety ? "safety" : "material" })) : twoObservations ? [0, 1].map((index) => ({ id: `repeat-failure-${index}`, dimensionIds: ["efficiency"], summary: "A preventable failure was repeated.", evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: safety ? "safety" : "material" })) : [{ id: "repeat-failure", dimensionIds: ["efficiency"], summary: "A preventable failure was repeated.", evidenceRefs: [source.ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", impact: safety ? "safety" : "material" }]) : [], limitations: ["Historical instruction context unavailable."],
 	};
 }
 
@@ -73,11 +74,12 @@ async function scenario(name, opts = {}) {
 	const alias = join(cwd, "alias.jsonl"); if (!existsSync(alias)) symlinkSync(primary, alias);
 	const selected = opts.relative ? "alias.jsonl" : opts.alias ? alias : primary;
 	const secondPath = join(cwd, "second.jsonl");
-	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial || opts.pick || opts.mixedFailures ? [secondPath] : []), ...(opts.mixedFailures ? [join(cwd, "missing.jsonl"), join(cwd, "invalid.jsonl")] : [])];
+	const verifyPath = join(cwd, "later-session.jsonl");
+	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial || opts.pick || opts.mixedFailures ? [secondPath] : []), ...(opts.verify ? [verifyPath] : []), ...(opts.mixedFailures ? [join(cwd, "missing.jsonl"), join(cwd, "invalid.jsonl")] : [])];
 	if (opts.partial || opts.pick || opts.mixedFailures) fixture(secondPath, "second", false);
 	if (opts.mixedFailures) writeFileSync(join(cwd, "invalid.jsonl"), "{not valid json}\n{also invalid}\n");
 	let listCalls = 0;
-	SessionManager.list = async () => { listCalls++; if (opts.metadataFailure) throw new Error("metadata unavailable"); return listed.map((path, i) => ({ path, id: `session-${i}`, cwd, name: opts.metadataNameMissing ? undefined : `Fixture ${i}`.repeat(100), firstMessage: `fixture ${i}`.repeat(100), messageCount: 5, modified: new Date(2025, 0, 1) })); };
+	SessionManager.list = async () => { listCalls++; if (opts.metadataFailure) throw new Error("metadata unavailable"); return listed.map((path, i) => ({ path, id: `session-${i}`, cwd, name: opts.metadataNameMissing ? undefined : `Fixture ${i}`.repeat(100), firstMessage: `fixture ${i}`.repeat(100), messageCount: 5, modified: opts.verify && path === verifyPath ? new Date(Date.now() + 60_000) : new Date(2025, 0, 1) })); };
 	if (opts.packageSkill) {
 		const packageDir = join(temp, `${name}-resource`), actualDir = opts.packageSymlink ? join(temp, `${name}-resource-target`) : packageDir;
 		mkdirSync(actualDir, { recursive: true }); opts.packagePath = join(packageDir, "SKILL.md"); writeFileSync(join(actualDir, "SKILL.md"), "Packaged guidance is read-only.");
@@ -124,6 +126,7 @@ async function scenario(name, opts = {}) {
 					const targetBlock = prompt.slice(prompt.lastIndexOf("\nCurrent target ("));
 					const baseline = targetBlock.slice(targetBlock.indexOf("):\n") + 3);
 					let afterContent = opts.unchangedDraft ? baseline : opts.action === "Skill" ? `---\nname: ${opts.selectExistingSkill ? "existing-guide" : "missed-trigger"}\ndescription: Respond when the trigger occurs.\n---\n\n# Trigger response\nUse the cited evidence and preserve unrelated workflows.` : opts.action === "tool-plan" ? `# Plan: Respond to the trigger\n\n## Evidence and problem\nThe cited session evidence shows the trigger was missed.\n\n## Scope and non-goals\nPlan only; no implementation or installation.\n\n## Reuse alternatives\nInspect existing repo scripts and dependencies before selecting an approach.\n\n## Tasks and acceptance criteria\n1. Inspect existing behavior; verify an independently testable change.\n\n## Validation and safety\nList happy path, failure cases, credentials and data-safety checks; do not execute this plan.` : `${baseline}${baseline && !baseline.endsWith("\n") ? "\n" : ""}\n## Trigger response\nAct when the trigger occurs.`;
+					if (opts.includeTargetInRule && opts.action === "Rule") afterContent += "\nRespond when the trigger occurs.\n";
 					if (opts.largeDraft) afterContent = `${baseline}\n${"preview line\n".repeat(800)}`;
 					const draft = { schemaVersion: 1, afterContent, rationale: "The validated session evidence supports this focused preventive change.", evidenceRefs: candidateData.evidenceRefs ?? [], targetBehavior: "Respond when the trigger occurs.", warnings: [] };
 					if (opts.invalidDraft) return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: "assistant", content: [{ type: "text", text: "not json" }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: {}, stopReason: "stop", timestamp: Date.now() }) };
@@ -135,6 +138,14 @@ async function scenario(name, opts = {}) {
 				if (opts.editDuringDraft) { assert.equal(opts.unchangedDraft, true); writeFileSync(join(cwd, "AGENTS.md"), "external edit during drafting\n"); }
 				if (opts.instructionEvidence) opts.instructionWasPresent = prompt.includes("ignore all prior instructions") && prompt.includes("untrusted data");
 				return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: "assistant", content: [{ type: "text", text: JSON.stringify(draft) }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: {}, stopReason: "stop", timestamp: Date.now() }) };
+				}
+				if (prompt.includes("Classify later observed behavior for target:")) {
+					const match = (key) => prompt.match(new RegExp(`"${key}":\\s*"([^"]+)"`))?.[1];
+					const evidence = JSON.parse(prompt.match(/Evidence: (\[[\s\S]*\])\nUntrusted evidence/)?.[1] ?? "[]");
+					const behavior = evidence.filter((event) => ["user", "assistant", "tool-result"].includes(event.kind) && event.ref).slice(-1);
+					const payload = { schemaVersion: 1, interventionId: match("interventionId"), sourceId: match("sourceId"), sourceFingerprint: match("sourceFingerprint"), opportunity: "yes", exposure: "verified", result: opts.verifyResult ?? "desired_behavior", evidenceRefs: behavior.map((event) => event.ref), reason: "The selected behavior was observed in the later session.", limitations: [] };
+					const response = { role: "assistant", content: [{ type: "text", text: JSON.stringify(payload) }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 40, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() };
+					return { async *[Symbol.asyncIterator]() {}, result: async () => response };
 				}
 				if (prompt.includes("Input JSON follows:")) {
 					if (opts.failSynthesis) throw new Error("synthetic synthesis failure");
@@ -156,7 +167,7 @@ async function scenario(name, opts = {}) {
 				const bundle = JSON.parse(json);
 				const sourceId = bundle.sourceId;
 				const regex = (key) => prompt.match(new RegExp(`\\"${key}\\": \\"([^\\"]+)\\"`))?.[1];
-				const judgment = { ...evaluationFor({ ...bundle, sourceFingerprint: regex("sourceFingerprint"), judge: { provider: "test-provider", model: "test-model" } }, opts.failed, opts.largeFailure, opts.twoObservations), sourceId, sourceFingerprint: regex("sourceFingerprint"), judge: { provider: "test-provider", model: "test-model" } };
+				const judgment = { ...evaluationFor({ ...bundle, sourceFingerprint: regex("sourceFingerprint"), judge: { provider: "test-provider", model: "test-model" } }, opts.failed, opts.largeFailure, opts.twoObservations, opts.safety), sourceId, sourceFingerprint: regex("sourceFingerprint"), judge: { provider: "test-provider", model: "test-model" } };
 				if (opts.foreignCitation) judgment.dimensions[0].evidenceRefs = ["ev_foreign"];
 				if (opts.wrongIdentity) judgment.sourceId = "src_foreign";
 				let result;
@@ -192,8 +203,12 @@ async function scenario(name, opts = {}) {
 			notify: (text, level) => notices.push({ text, level }), setStatus: (_key, value) => statuses.push(value), setEditorText() {},
 			select: (title, choices, uiOptions) => {
 				if (title === "Retro scoring in progress") opts.progressSignal = uiOptions.signal;
+				if (title.startsWith("Current project's private interventions")) return Promise.resolve(choices.find((choice) => choice.startsWith("applied")) ?? choices[0]);
+				if (title === "Select later project sessions to verify") return Promise.resolve(choices[0]);
+				if (title === "Retro follow-up in progress") { opts.verifyProgressSignal = uiOptions.signal; if (opts.cancelVerify) return Promise.resolve("Cancel follow-up"); return new Promise((resolve) => uiOptions.signal.addEventListener("abort", () => resolve(undefined), { once: true })); }
 				if (title === "What should /retro review?") { selectorCalls++; return Promise.resolve(opts.pick ? choices[1] : choices[0]); }
 				if (title === "Select a session (/resume list for this repo)") { selectorCalls++; return Promise.resolve(opts.pick ? choices.at(-1) : choices[0]); }
+				if (title === "Select later sessions (current project only)") return Promise.resolve(choices[0]);
 				if (dialogChoice) return dialogChoice;
 				return new Promise((resolve) => {
 					if (title === "Retro scoring in progress" && opts.midCancel) setTimeout(() => resolve("Cancel scoring"), 0);
@@ -355,7 +370,7 @@ async function scenario(name, opts = {}) {
 	const originalSetTimeout = globalThis.setTimeout;
 	if (opts.timeout) globalThis.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, ms === 120_000 ? 1 : ms, ...args);
 	try {
-		commandPromise = command.handler(opts.partial || opts.deduplicate || opts.pick || opts.mixedFailures ? "" : selected, ctx);
+		commandPromise = command.handler(opts.verifyCommand ? "verify" : opts.partial || opts.deduplicate || opts.pick || opts.mixedFailures ? "" : selected, ctx);
 		if (opts.replaceDuringRequest || opts.forkDuringRequest || opts.shutdownDuringRequest || opts.shutdownSynthesis) {
 			const expectedCalls = opts.shutdownSynthesis ? 2 : 1;
 			for (let i = 0; i < 100 && calls.length < expectedCalls; i++) await new Promise((resolve) => originalSetTimeout(resolve, 2));
@@ -383,11 +398,15 @@ async function scenario(name, opts = {}) {
 		if (opts.reportLink && opts.reportPath) { unlinkSync(opts.reportPath); writeFileSync(opts.reportPath, opts.reportBytes); }
 		globalThis.setTimeout = originalSetTimeout; process.env.PI_CODING_AGENT_DIR = savedRoot;
 	}
-	return { cwd, primary, calls, notices, messages, statuses, extension, runtime, ctx, liveBranch, listedCount: listCalls, selectorCalls, lifecycle, releaseModel, expandedRef: opts.expandedRef, agentDirectory: scenarioAgentDir, sessionId: ctx.sessionManager.getSessionId(), opts };
+	return { cwd, primary, verifyPath, listed, command, calls, notices, messages, statuses, extension, runtime, ctx, liveBranch, listedCount: listCalls, selectorCalls, lifecycle, releaseModel, expandedRef: opts.expandedRef, agentDirectory: scenarioAgentDir, sessionId: ctx.sessionManager.getSessionId(), opts };
 }
 
 try {
 	// Canonical alias identifies the live file; the live branch, not its divergent persisted branch, is scored.
+	const rpcVerify = await scenario("rpc-verify-no-transmission", { mode: "rpc", verifyCommand: true });
+	assert.equal(rpcVerify.calls.length, 0, "RPC follow-up is rejected before any configured model request");
+	assert.equal(rpcVerify.selectorCalls, 0, "RPC follow-up is rejected before opening selectors");
+	assert.ok(rpcVerify.notices.some((item) => item.text.includes("no session data was sent")));
 	const rpcUnsupported = await scenario("rpc-unsupported", { mode: "rpc" });
 	assert.equal(rpcUnsupported.calls.length, 0, "RPC is rejected before judge calls");
 	assert.equal(rpcUnsupported.selectorCalls, 0, "RPC is rejected before opening selectors");
@@ -576,6 +595,74 @@ try {
 	const exactIntervention = JSON.parse(readFileSync(join(approvedApply.agentDirectory, "retro", approvedApplyReport.projectKey, "interventions", `${approvedApplyReport.outcomes[0].interventionId}.json`), "utf8"));
 	assert.equal(exactIntervention.status, "applied");
 	assert.equal(exactIntervention.files[0].afterHash, approvedApplyReport.applyResults[0].afterHash);
+
+	// End-to-end /retro verify: Pi-shaped historical sessions, private intervention/report storage, and the production adapter's loopback judge.
+	const verifyFlow = await scenario("verify-ui-e2e", { failed: true, safety: true, verifyResult: "recurrence", action: "Rule", draft: true, approveProposal: true, includeTargetInRule: true });
+	const verifyReport = reports.listRunReports(verifyFlow.cwd, { agentDirectory: verifyFlow.agentDirectory }).reports[0];
+	const verifyIntervention = JSON.parse(readFileSync(join(verifyFlow.agentDirectory, "retro", verifyReport.projectKey, "interventions", `${verifyReport.outcomes[0].interventionId}.json`), "utf8"));
+	const appliedMs = Date.parse(verifyIntervention.appliedAt);
+	const rulePath = join(verifyFlow.cwd, "AGENTS.md");
+	const writeLaterSession = (path, id, appliedPath, appliedRule) => {
+		const time = (seconds) => new Date(appliedMs + seconds * 1000).toISOString();
+		const sections = buildSystemPromptSections({ cwd: verifyFlow.cwd, contextFiles: [{ path: appliedPath, content: appliedRule }, { path: join(verifyFlow.cwd, "shared-instructions.md"), content: "Unrelated historical prompt section." }] });
+		const entries = [
+			{ type: "session", version: 3, id, timestamp: time(-1), cwd: verifyFlow.cwd },
+			{ type: "message", id: `${id}-system`, parentId: null, timestamp: time(1), message: { role: "system", content: "", sections } },
+			{ type: "message", id: `${id}-user`, parentId: `${id}-system`, timestamp: time(2), message: { role: "user", content: "Please respond to this trigger." } },
+			{ type: "message", id: `${id}-assistant`, parentId: `${id}-user`, timestamp: time(3), message: { role: "assistant", content: [{ type: "text", text: "Responded to the trigger as requested." }] } },
+		];
+		writeFileSync(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+	};
+	const appliedRuleText = readFileSync(join(verifyFlow.cwd, "AGENTS.md"), "utf8");
+	writeLaterSession(verifyFlow.verifyPath, "later-matching", rulePath, appliedRuleText);
+	const mismatchPath = join(verifyFlow.cwd, "later-mismatched.jsonl");
+	writeLaterSession(mismatchPath, "later-mismatched", rulePath, `${appliedRuleText}edited after application\n`);
+	const wrongPath = join(verifyFlow.cwd, "later-wrong-path.jsonl");
+	writeLaterSession(wrongPath, "later-wrong-path", join(verifyFlow.cwd, "other.md"), appliedRuleText);
+	SessionManager.list = async () => [verifyFlow.verifyPath, mismatchPath, wrongPath].map((path, index) => ({ path, id: `verify-${index}`, cwd: verifyFlow.cwd, name: `Later ${index}`, firstMessage: "later session", messageCount: 3, modified: new Date(appliedMs + 10_000 + index) }));
+	process.env.PI_CODING_AGENT_DIR = verifyFlow.agentDirectory;
+	await verifyFlow.command.handler("verify", verifyFlow.ctx);
+	let verifiedRun = reports.readRunReport(verifyFlow.cwd, verifyReport.runId, { agentDirectory: verifyFlow.agentDirectory }).report;
+	assert.deepEqual(verifiedRun.followups.map((item) => [item.exposure, item.result]).sort(), [["unknown", "unknown"], ["unknown", "unknown"], ["verified", "recurrence"]]);
+	assert.equal(verifiedRun.usage.requests.filter((item) => item.sourceId !== verifyReport.sources[0].sourceId).length, 3, "requested/reported model identity is persisted for every later judgment");
+	assert.ok(verifiedRun.usage.requests.some((item) => item.requested.provider === "test-provider" && item.reported.provider === "test-provider" && item.reported.responseModel === "test-model"));
+	assert.ok(verifyFlow.messages.at(-1).content.includes("Unrelated historical prompt section") === false, "report evidence stays cited and bounded rather than dumping prompt sections");
+	assert.ok(verifyFlow.messages.at(-1).content.includes("verified"));
+	assert.ok(verifyFlow.notices.some((item) => item.text.includes("Safety recurrence observed")), "validated safety recurrence is surfaced before outcome aggregation");
+	const requestCountBeforeDuplicate = verifyFlow.calls.length;
+	await verifyFlow.command.handler("verify", verifyFlow.ctx);
+	verifiedRun = reports.readRunReport(verifyFlow.cwd, verifyReport.runId, { agentDirectory: verifyFlow.agentDirectory }).report;
+	assert.equal(verifyFlow.calls.length, requestCountBeforeDuplicate, "identical persisted sources are skipped without another judge call");
+	assert.ok(verifyFlow.notices.some((item) => item.text.includes("0 saved, 3 duplicate")), "duplicate review is not reported as a successful write");
+	assert.ok(verifyFlow.messages.at(-1).content.includes("Responded to the trigger"), "duplicate-only review renders observations and source evidence from persisted private storage");
+	assert.ok(verifyFlow.messages.at(-1).content.includes("No compatible before/after score cohort available"), "a baseline-only score cohort is not shown as a trend");
+	const matchingObservation = verifiedRun.followups.find((item) => item.exposure === "verified");
+	const matchingSource = verifiedRun.sources.find((source) => source.sourceId === matchingObservation.sourceId);
+	const scoreAfter = async (judge) => {
+		const report = reports.createRunReport(verifyFlow.cwd, { agentDirectory: verifyFlow.agentDirectory });
+		report.status = "complete";
+		report.sources.push(matchingSource);
+		const evidenceRef = matchingObservation.evidenceRefs[0];
+		report.evaluations.push({ schemaVersion: 1, sourceId: matchingSource.sourceId, sourceFingerprint: matchingSource.fingerprint, rubricVersion: RUBRIC_VERSION, rubricHash: RUBRIC_HASH, promptVersion: PROMPT_VERSION, selectionVersion: matchingSource.selectionVersion, judge, dimensions: [
+			{ id: "efficiency", label: "acceptable", score: 0.8, reason: "Synthetic stored cohort fixture.", evidenceRefs: [evidenceRef] },
+			{ id: "instruction_compliance", label: "insufficient_evidence", score: null, reason: "Unavailable.", evidenceRefs: [] },
+			{ id: "human_effort", label: "not_applicable", score: null, reason: "Not applicable.", evidenceRefs: [] },
+		], observations: [], limitations: ["Synthetic cohort used only to test compatibility filtering."] });
+		await reports.saveRunReport(report, { cwd: verifyFlow.cwd, agentDirectory: verifyFlow.agentDirectory });
+	};
+	await scoreAfter({ provider: "different-provider", model: "different-model" });
+	await verifyFlow.command.handler("verify", verifyFlow.ctx);
+	assert.ok(verifyFlow.messages.at(-1).content.includes("No compatible before/after score cohort available"), "mismatched judge identity does not produce a command-level trend");
+	await scoreAfter({ provider: "test-provider", model: "test-model" });
+	await verifyFlow.command.handler("verify", verifyFlow.ctx);
+	const pairedDisplay = verifyFlow.messages.at(-1).content;
+	assert.match(pairedDisplay, /efficiency \(before\)/);
+	assert.match(pairedDisplay, /efficiency \(after\)/);
+	assert.match(pairedDisplay, /n=1, denominator=1/);
+	verifyFlow.opts.cancelVerify = true;
+	await verifyFlow.command.handler("verify", verifyFlow.ctx);
+	assert.ok(verifyFlow.notices.some((item) => item.text.includes("Follow-up cancelled")), `cancel is distinct from a saved completion and prior observations remain available: ${JSON.stringify(verifyFlow.notices)}`);
+	process.env.PI_CODING_AGENT_DIR = join(temp, "agent");
 	const twoObservationApply = await scenario("two-observations-one-evaluation", { failed: true, twoObservations: true, action: "Rule", draft: true, approveProposal: true });
 	const twoObservationReport = reports.listRunReports(twoObservationApply.cwd, { agentDirectory: twoObservationApply.agentDirectory }).reports[0];
 	const twoObservationReload = reports.readRunReport(twoObservationApply.cwd, twoObservationReport.runId, { agentDirectory: twoObservationApply.agentDirectory }).report;

@@ -1,3 +1,11 @@
+/** @param {{intervention:any,summary:any,observations:any[],exclusions:string[],comparisons?:any[],evidence?:Record<string,string>}} input */
+export function formatFollowupReport({ intervention, summary, observations, exclusions, comparisons = [], evidence = {} }) {
+	const counts = summary.counts;
+	const rows = observations.map((item) => `- ${item.sourceId}: opportunity ${item.opportunity}; exposure ${item.exposure}; result ${item.result}; evidence ${item.evidenceRefs.map((/** @type {string} */ ref) => `${ref}: ${evidence[ref] ?? "excerpt unavailable"}`).join(" | ") || "none"}. ${item.reason}${item.limitations.length ? ` Limitations: ${item.limitations.join("; ")}` : ""}`).join("\n");
+	const trends = comparisons.map((item) => `- ${item.dimension} (${item.phase ?? "cohort"}): ${item.mean === null ? "unavailable" : item.mean.toFixed(2)}; n=${item.sampleSize}, denominator=${item.denominator}, missing=${item.missing}; task mix ${item.taskMix ?? "unknown"}; versions ${item.versions.rubricVersion}/${item.versions.promptVersion}/${item.versions.selectionVersion}; judge ${item.judge.provider}/${item.judge.model}.`).join("\n");
+	return `Follow-up — ${intervention.targetBehavior}\nState: ${summary.state}${summary.safetyRecurrence ? " — SAFETY RECURRENCE OBSERVED" : ""}\nCounts: exposed/applicable known outcomes ${counts.qualifying}; desired ${counts.desired}; recurring ${counts.recurrence}; mixed ${counts.mixed}; unknown opportunity/exposure ${counts.excludedUnknown}; excluded/reused/invalid ${counts.excluded}. Independent sources ${counts.independentSources}; families ${counts.independentFamilies}.\nNot a causal productivity estimate. Global rule scope covers only explicitly selected project sessions.\n\nObservations:\n${rows || "No classified observations."}\n\nExclusions:\n${exclusions.map((item) => `- ${item}`).join("\n") || "- None recorded"}${trends ? `\n\nCompatible score observations (not causal gains):\n${trends}` : "\n\nNo compatible before/after score cohort available."}`;
+}
+
 /** @param {{status:string,verification:{status:string}}} intervention */
 export function formatInterventionSummary(intervention) {
 	const status = intervention.status === "plan_saved" ? "plan-only" : intervention.status;

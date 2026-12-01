@@ -141,7 +141,7 @@ try {
 	const followupEvents = [
 		{ ref: "followup-task", kind: "user", timestamp: "2025-01-03T00:00:00.000Z", text: "Run the check" },
 		...Array.from({ length: 20 }, (_, i) => ({ ref: `followup-pressure-${i}`, kind: "tool-result", timestamp: `2025-01-03T00:00:${String(i + 1).padStart(2, "0")}.000Z`, text: "x".repeat(1_000) })),
-		{ ref: "followup-instruction", kind: "instruction", timestamp: "2025-01-03T00:01:00.000Z", text: appliedInstruction },
+		{ ref: "followup-instruction", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:01:00.000Z", text: `<project_instructions path="${intervention.files[0].path}">\n${appliedInstruction}\n</project_instructions>` },
 		{ ref: "followup-outcome", kind: "assistant", timestamp: "2025-01-03T00:02:00.000Z", text: longOutcomeText },
 	];
 	const judged = await evaluateFollowup({ intervention, sourceResult: { snapshot: followupSnapshot, events: followupEvents }, exposureProof: { sourceId: followupSnapshot.sourceId, sourceFingerprint: followupSnapshot.fingerprint, evidenceRefs: ["followup-instruction"] }, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: intervention.interventionId, sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["followup-outcome"], reason: "Observed desired behavior.", limitations: [] }) });

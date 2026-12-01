@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot } from "../extensions/retro-evidence.mjs";
 import {
 	MAX_RUN_REPORT_BYTES, createRunReport, evaluationCacheKey, findReusableEvaluation, getAgentDirectory,
-	listRunReports, projectKeyFor, projectStorePath, readRunReport, reportPathFor, saveRunReport, saveIntervention, preflightInterventionStorage,
+	listRunReports, projectKeyFor, projectStorePath, readRunReport, reportPathFor, saveRunReport, saveIntervention, preflightInterventionStorage, saveFollowupObservation, readFollowupObservations,
 } from "../extensions/retro-store.mjs";
 import { PROMPT_VERSION, RUBRIC_HASH, RUBRIC_VERSION } from "../extensions/retro-review.mjs";
 import { SELECTION_VERSION } from "../extensions/retro-evidence-selection.mjs";
 import { evidenceOriginsFor, validateCandidateSynthesis } from "../extensions/retro-parse.mjs";
+import { evaluateFollowup, summarizeFollowups } from "../extensions/retro-followup.mjs";
 
 const temp = mkdtempSync(join(tmpdir(), "retro-store-check-"));
 const agentDirectory = join(temp, "custom-agent");
@@ -115,7 +117,8 @@ try {
 	candidateReport.candidates = candidatePayload.candidates;
 	candidateReport.decisions = [{ candidateId: "trigger-check", decision: "accepted" }];
 	await saveRunReport(candidateReport, { cwd, agentDirectory });
-	const intervention = { schemaVersion: 1, interventionId: "4f4d75ac-223f-4d93-b277-b96d1f099425", runId: candidateReport.runId, candidateId: "trigger-check", kind: "rule", scope: "repo", appliedAt: "2025-01-02T00:00:00.000Z", files: [{ path: join(cwd, "AGENTS.md"), beforeHash: "b".repeat(64), afterHash: "a".repeat(64) }], status: "applied", targetBehavior: candidatePayload.candidates[0].targetBehavior, evidenceRefs: [ref], baselineEvaluationRefs: [`${candidateSource.sourceId}:${candidateSource.sourceId}:${candidateSource.fingerprint}`], verification: { status: "not_run", commands: [] }, limitations: [] };
+	const appliedInstruction = candidatePayload.candidates[0].targetBehavior;
+	const intervention = { schemaVersion: 1, interventionId: "4f4d75ac-223f-4d93-b277-b96d1f099425", runId: candidateReport.runId, candidateId: "trigger-check", kind: "rule", scope: "repo", appliedAt: "2025-01-02T00:00:00.000Z", files: [{ path: join(cwd, "AGENTS.md"), beforeHash: "b".repeat(64), afterHash: createHash("sha256").update(appliedInstruction).digest("hex") }], status: "applied", targetBehavior: appliedInstruction, evidenceRefs: [ref], baselineEvaluationRefs: [`${candidateSource.sourceId}:${candidateSource.sourceId}:${candidateSource.fingerprint}`], verification: { status: "not_run", commands: [] }, limitations: [] };
 	preflightInterventionStorage(cwd, agentDirectory);
 	const interventionPath = saveIntervention(intervention, { cwd, agentDirectory });
 	assert.equal(JSON.parse(readFileSync(interventionPath, "utf8")).status, "applied");
@@ -133,6 +136,38 @@ try {
 	candidateReport.outcomes.push({ interventionId: intervention.interventionId });
 	await saveRunReport(candidateReport, { cwd, agentDirectory });
 	assert.deepEqual(readRunReport(cwd, candidateReport.runId, { agentDirectory }).report.outcomes, candidateReport.outcomes, "intervention links validate after report reload");
+	const followupSnapshot = { sourceId: "src_followup_fixture", sessionId: "followup-session", familyId: "followup-family", path: null, cwd, leafId: null, cutoff: { entryId: "followup-outcome", line: 4, byteLength: null, capturedAt: "2025-02-01T00:00:00.000Z" }, fingerprint: "f".repeat(64), warnings: [], selectionVersion: SELECTION_VERSION };
+	const longOutcomeText = `Check passed ${"y".repeat(30_000)}`;
+	const followupEvents = [
+		{ ref: "followup-task", kind: "user", timestamp: "2025-01-03T00:00:00.000Z", text: "Run the check" },
+		...Array.from({ length: 20 }, (_, i) => ({ ref: `followup-pressure-${i}`, kind: "tool-result", timestamp: `2025-01-03T00:00:${String(i + 1).padStart(2, "0")}.000Z`, text: "x".repeat(1_000) })),
+		{ ref: "followup-instruction", kind: "instruction", timestamp: "2025-01-03T00:01:00.000Z", text: appliedInstruction },
+		{ ref: "followup-outcome", kind: "assistant", timestamp: "2025-01-03T00:02:00.000Z", text: longOutcomeText },
+	];
+	const judged = await evaluateFollowup({ intervention, sourceResult: { snapshot: followupSnapshot, events: followupEvents }, exposureProof: { sourceId: followupSnapshot.sourceId, sourceFingerprint: followupSnapshot.fingerprint, evidenceRefs: ["followup-instruction"] }, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: intervention.interventionId, sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["followup-outcome"], reason: "Observed desired behavior.", limitations: [] }) });
+	assert.ok(!judged.bundle.events.some((event) => event.ref === "followup-instruction"), "budget pressure excludes proof from the judge bundle");
+	const judgedOutcome = judged.bundle.events.find((event) => event.ref === "followup-outcome");
+	assert.ok(judgedOutcome.text.length < longOutcomeText.length && judgedOutcome.truncated, "judge receives the bounded cited event");
+	assert.deepEqual(judged.persistedEvents.map((event) => event.ref), followupEvents.filter((event) => new Set([...judged.bundle.events, ...judged.exposureEvents].map((item) => item.ref)).has(event.ref)).map((event) => event.ref), "proof excerpts retain source order");
+	const persisted = await saveFollowupObservation(cwd, intervention.interventionId, judged.observation, { source: judged.source, bundle: judged.bundle, exposureEvents: judged.exposureEvents, persistedEvents: judged.persistedEvents, agentDirectory });
+	assert.deepEqual(readFollowupObservations(cwd, candidateReport.runId, { agentDirectory }), persisted, "validated evaluator output survives originating-report read");
+	const storedFollowupReport = readRunReport(cwd, candidateReport.runId, { agentDirectory }).report;
+	const storedSources = Object.fromEntries(storedFollowupReport.sources.map((item) => [item.sourceId, item]));
+	assert.deepEqual(storedSources[judged.source.sourceId].excerpts.map((item) => item.ref), judged.persistedEvents.map((event) => event.ref), "read preserves the source order including omitted proof excerpts");
+	const reloadedOutcome = JSON.parse(storedSources[judged.source.sourceId].excerpts.find((item) => item.ref === "followup-outcome").text);
+	assert.equal(reloadedOutcome.text, judgedOutcome.text, "save/read retain the exact bounded judge excerpt");
+	assert.notEqual(reloadedOutcome.text, longOutcomeText, "save/read never restore the full source event");
+	assert.equal(summarizeFollowups(intervention, persisted, { sources: storedSources }).counts.qualifying, 1, "saved observation reaches deterministic summary only once");
+	assert.deepEqual(await saveFollowupObservation(cwd, intervention.interventionId, judged.observation, { source: judged.source, bundle: judged.bundle, exposureEvents: judged.exposureEvents, persistedEvents: judged.persistedEvents, agentDirectory }), persisted, "repeated review is immutable and idempotent");
+	const reportWithFollowup = readRunReport(cwd, candidateReport.runId, { agentDirectory }).report;
+	const followupReportPath = reportPathFor(cwd, candidateReport.runId, agentDirectory);
+	const originalFollowupBytes = readFileSync(followupReportPath);
+	const tamperedFollowup = structuredClone(reportWithFollowup); tamperedFollowup.followups[0].exposureRefs = ["foreign-exposure-ref"];
+	writeFileSync(followupReportPath, JSON.stringify(tamperedFollowup));
+	assert.throws(() => readFollowupObservations(cwd, candidateReport.runId, { agentDirectory }), /evidence or outcome|exposure proof/);
+	writeFileSync(followupReportPath, originalFollowupBytes);
+	candidateReport.followups = reportWithFollowup.followups; candidateReport.sources = reportWithFollowup.sources;
+	await assert.rejects(() => saveFollowupObservation(cwd, intervention.interventionId, { ...judged.observation, evidenceRefs: ["foreign"] }, { source: judged.source, bundle: judged.bundle, exposureEvents: judged.exposureEvents, persistedEvents: judged.persistedEvents, agentDirectory }), /citations|already/);
 	const planCandidate = { ...structuredClone(candidatePayload.candidates[0]), id: "plan-only", implementation: "tool-plan" };
 	candidateReport.candidates.push(planCandidate); candidateReport.decisions.push({ candidateId: planCandidate.id, decision: "accepted" });
 	await saveRunReport(candidateReport, { cwd, agentDirectory });
@@ -263,7 +298,7 @@ try {
 	await assert.rejects(() => saveRunReport(transcript, { cwd, agentDirectory }));
 	for (const field of ["candidates", "decisions", "guidance", "proposals", "outcomes", "followups"]) {
 		const invalid = structuredClone(report); invalid[field] = [{ unvalidated: true }];
-		const expected = field === "candidates" ? /Invalid persisted candidate/ : field === "decisions" ? /Invalid candidate decision/ : field === "guidance" ? /Invalid current guidance inspection snapshot/ : field === "proposals" ? /Invalid stored text proposal/ : field === "outcomes" ? /Invalid intervention report link/ : /remain empty/;
+		const expected = field === "candidates" ? /Invalid persisted candidate/ : field === "decisions" ? /Invalid candidate decision/ : field === "guidance" ? /Invalid current guidance inspection snapshot/ : field === "proposals" ? /Invalid stored text proposal/ : field === "outcomes" ? /Invalid intervention report link/ : /Invalid follow-up observation/;
 		await assert.rejects(() => saveRunReport(invalid, { cwd, agentDirectory }), expected);
 	}
 	const invalidScoringError = structuredClone(report); invalidScoringError.scoringErrors = [{ unvalidated: true }];

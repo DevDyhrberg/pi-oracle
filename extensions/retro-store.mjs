@@ -7,6 +7,7 @@ import { PROMPT_VERSION, RUBRIC_HASH, RUBRIC_VERSION, validateEvaluation } from 
 import { evidenceOriginsFor, isExecutableCandidateV2, validateCandidateSynthesis } from "./retro-parse.mjs";
 import { SELECTION_VERSION } from "./retro-evidence-selection.mjs";
 import { isProposalKindCompatible, textProposalId, validateSkillFrontmatter } from "./retro-proposals.mjs";
+import { verifyHistoricalExposure } from "./retro-followup.mjs";
 
 /** @typedef {import("./retro-review.mjs").SessionEvaluation} SessionEvaluation */
 /** @typedef {"scoring"|"review_ready"|"partial"|"cancelled"|"failed"|"complete"} RunStatus */
@@ -334,7 +335,24 @@ export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()
 		if (intervention.interventionId !== link.interventionId) throw new Error("Intervention report link ID mismatch");
 		validateIntervention(intervention, /** @type {StoredRunReport} */ (report));
 	}
-	if (report.followups.length) throw new Error("Run report followups must remain empty until their owning validator is available");
+	const followupKeys = ["schemaVersion", "interventionId", "sourceId", "sourceFingerprint", "opportunity", "exposure", "result", "evidenceRefs", "reason", "limitations", "exposureRefs", "scopeConfirmation"];
+	for (const item of report.followups) {
+		if (!isRecord(item) || Object.keys(item).length !== followupKeys.length || Object.keys(item).some((key) => !followupKeys.includes(key)) || item.schemaVersion !== 1 || !isUuid(item.interventionId) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || sources.get(item.sourceId).source.fingerprint !== item.sourceFingerprint || !["yes", "no", "unknown"].includes(item.opportunity) || !["verified", "unknown"].includes(item.exposure) || !["desired_behavior", "recurrence", "mixed", "unknown"].includes(item.result) || !Array.isArray(item.evidenceRefs) || item.evidenceRefs.length > 20 || new Set(item.evidenceRefs).size !== item.evidenceRefs.length || !Array.isArray(item.exposureRefs) || item.exposureRefs.length > 20 || new Set(item.exposureRefs).size !== item.exposureRefs.length || item.scopeConfirmation !== null && typeof item.scopeConfirmation !== "string" || typeof item.reason !== "string" || !item.reason.trim() || item.reason.length > 2_000 || !Array.isArray(item.limitations) || item.limitations.length > 12 || item.limitations.some((/** @type {unknown} */ text) => typeof text !== "string" || !text.trim() || text.length > 2_000)) throw new Error("Invalid follow-up observation");
+		const source = sources.get(item.sourceId).source;
+		if (item.evidenceRefs.some((/** @type {string} */ ref) => !source.excerpts.some((/** @type {{ref:string}} */ excerpt) => excerpt.ref === ref)) || item.exposureRefs.some((/** @type {string} */ ref) => !source.excerpts.some((/** @type {{ref:string}} */ excerpt) => excerpt.ref === ref)) || item.result !== "unknown" && !item.evidenceRefs.length || (item.opportunity !== "yes" || item.exposure !== "verified") && item.result !== "unknown") throw new Error("Follow-up evidence or outcome is unsupported by stored source excerpts");
+		const interventionRecord = JSON.parse(readFileSync(interventionPathFor(cwd, item.interventionId, agentDirectory), "utf8"));
+		if (!(interventionRecord.status === "applied" || interventionRecord.status === "partial" && item.scopeConfirmation === interventionRecord.targetBehavior) || interventionRecord.status !== "partial" && item.scopeConfirmation !== null) throw new Error("Follow-up intervention status or partial scope is ineligible");
+		if (item.exposure === "verified") {
+			const interventionPath = interventionPathFor(cwd, item.interventionId, agentDirectory);
+			const intervention = JSON.parse(readFileSync(interventionPath, "utf8"));
+			const events = source.excerpts.map((/** @type {{text:string}} */ excerpt) => { try { return JSON.parse(excerpt.text); } catch { return null; } }).filter((/** @type {any} */ item) => item !== null);
+			const proof = verifyHistoricalExposure({ intervention, source: source, events, proof: { sourceId: item.sourceId, sourceFingerprint: item.sourceFingerprint, evidenceRefs: item.exposureRefs }, behaviorRefs: item.evidenceRefs });
+			if (!proof || proof.evidenceRefs.length !== item.exposureRefs.length) throw new Error("Stored follow-up exposure proof cannot be revalidated");
+		} else if (item.exposureRefs.length) throw new Error("Unknown exposure cannot carry verified proof refs");
+		if (report.followups.some((/** @type {any} */ other) => other !== item && other.interventionId === item.interventionId && other.sourceFingerprint === item.sourceFingerprint)) throw new Error("Repeated follow-up source fingerprint");
+		if (!report.outcomes.some((/** @type {{interventionId:string}} */ link) => link.interventionId === item.interventionId)) throw new Error("Follow-up intervention reference is not linked to this report");
+		assertJsonSafe(item, "Follow-up observation");
+	}
 	if (report.schemaVersion >= 2 && (!Array.isArray(report.reuseProvenance) || report.reuseProvenance.some((item) => !isRecord(item) || Object.keys(item).some((key) => !["sourceId", "runId", "originalSourceId"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || !isUuid(item.runId) || typeof item.originalSourceId !== "string" || item.originalSourceId !== item.sourceId || !report.evaluations.some(/** @param {any} evaluation */ (evaluation) => evaluation.sourceId === item.sourceId)) || new Set(report.reuseProvenance.map((item) => item.sourceId)).size !== report.reuseProvenance.length)) throw new Error("Invalid reuse provenance");
 	for (const item of report.scoringErrors) {
 		if (!isRecord(item) || Object.keys(item).some((key) => !["sourceId", "code", "message"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || typeof item.code !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(item.code) || typeof item.message !== "string" || !item.message || item.message.length > 500) throw new Error("Invalid scoring error metadata");
@@ -436,6 +454,7 @@ export async function saveRunReport(report, { cwd, agentDirectory = getAgentDire
 			if (!existing.report) throw new Error(existing.warning ?? "Existing run report is invalid");
 			assertEvaluationAppendOnly(existing.report, valid);
 			if (valid.outcomes.length < existing.report.outcomes.length || existing.report.outcomes.some((item, index) => !isDeepStrictEqual(item, valid.outcomes[index]))) throw new Error("Existing intervention links are immutable and cannot be removed or replaced");
+			if (valid.followups.length < existing.report.followups.length || existing.report.followups.some((item, index) => !isDeepStrictEqual(item, valid.followups[index]))) throw new Error("Existing follow-up observations are immutable and cannot be removed or replaced");
 		}
 		await atomicWrite(path, text, replaceExisting, _testHooks?.afterTempWrite);
 		return path;
@@ -500,4 +519,60 @@ export function findReusableEvaluation(cwd, requested, { agentDirectory = getAge
 		if (matchingRequest && evaluation.sourceFingerprint === requested.sourceFingerprint && evaluation.rubricHash === requested.rubricHash && evaluation.promptVersion === requested.promptVersion && evaluation.selectionVersion === requested.selectionVersion) return { evaluation, source: report.sources.find((source) => source.sourceId === evaluation.sourceId), runId: report.runId, sourceId: evaluation.sourceId };
 	}
 	return undefined;
+}
+
+/** Read and revalidate one immutable intervention record. @param {string} cwd @param {string} interventionId @param {{agentDirectory?:string}} [options] */
+export function readIntervention(cwd, interventionId, { agentDirectory = getAgentDirectory() } = {}) {
+	const path = interventionPathFor(cwd, interventionId, agentDirectory);
+	assertSafeReportDestination(path);
+	const stat = lstatSync(path);
+	if (stat.size > MAX_INTERVENTION_BYTES) throw new Error("Intervention file exceeds 1 MiB");
+	const raw = JSON.parse(readFileSync(path, "utf8"));
+	const result = readRunReport(cwd, raw.runId, { agentDirectory });
+	if (!result.report) throw new Error(result.warning ?? "Originating report unavailable");
+	return validateIntervention(raw, result.report);
+}
+
+/** Persist a validated observation and only the bounded source excerpts it cites in the originating report. @param {string} cwd @param {string} interventionId @param {any} observation @param {{source:any,bundle:any,exposureEvents?:any[],persistedEvents:any[],agentDirectory?:string}} options */
+export async function saveFollowupObservation(cwd, interventionId, observation, { source, bundle, exposureEvents = [], persistedEvents, agentDirectory = getAgentDirectory() }) {
+	const intervention = readIntervention(cwd, interventionId, { agentDirectory });
+	const result = readRunReport(cwd, intervention.runId, { agentDirectory });
+	if (!result.report) throw new Error(result.warning ?? "Originating report unavailable");
+	if (!source || !bundle || source.sourceId !== observation?.sourceId || source.fingerprint !== observation?.sourceFingerprint) throw new Error("Follow-up source identity mismatch");
+	if (observation.interventionId !== interventionId || observation.schemaVersion !== 1 || !Array.isArray(observation.evidenceRefs) || observation.evidenceRefs.some((/** @type {string} */ ref) => !bundle.events.some((/** @type {any} */ event) => event.ref === ref))) throw new Error("Follow-up observation citations or identity are invalid");
+	const report = structuredClone(result.report);
+	if (report.followups.some((/** @type {any} */ item) => item.interventionId === interventionId && item.sourceFingerprint === observation.sourceFingerprint)) return readFollowupObservations(cwd, intervention.runId, { agentDirectory });
+	let stored = report.sources.find((item) => item.sourceId === source.sourceId);
+	const required = new Set([...bundle.events.map((/** @type {any} */ event) => event.ref), ...exposureEvents.map((/** @type {any} */ event) => event.ref)]);
+	if (!Array.isArray(persistedEvents) || new Set(persistedEvents.map((/** @type {any} */ event) => event.ref)).size !== persistedEvents.length || persistedEvents.length !== required.size || persistedEvents.some((/** @type {any} */ event) => !required.has(event.ref))) throw new Error("Follow-up excerpts must preserve the evaluator's source-ordered evidence set");
+	if (!Array.isArray(observation.exposureRefs) || observation.exposureRefs.some((/** @type {string} */ ref) => !exposureEvents.some((/** @type {any} */ event) => event.ref === ref))) throw new Error("Follow-up exposure proof events are missing");
+	const persistedByRef = new Map(persistedEvents.map((/** @type {any} */ event) => [event.ref, event]));
+	for (const event of [...bundle.events, ...exposureEvents]) {
+		const expected = exposureEvents.find((/** @type {any} */ proof) => proof.ref === event.ref) ?? event;
+		if (!isDeepStrictEqual(persistedByRef.get(event.ref), expected)) throw new Error("Follow-up excerpts must preserve bounded judge events and full exposure proof only");
+	}
+	const excerpts = persistedEvents.map((/** @type {any} */ event) => ({ ref: event.ref, text: JSON.stringify(event) }));
+	if (excerpts.reduce((/** @type {number} */ total, excerpt) => total + excerpt.text.length, 0) > MAX_CITED_EXCERPTS_PER_SOURCE) throw new Error("Follow-up proof and bounded behavior excerpts exceed the storage budget");
+	if (stored) {
+		const prior = stored;
+		if (prior.fingerprint !== source.fingerprint || excerpts.some((/** @type {any} */ excerpt) => !prior.excerpts.some((/** @type {any} */ item) => item.ref === excerpt.ref && item.text === excerpt.text))) throw new Error("Follow-up source conflicts with the report's frozen snapshot");
+	} else {
+		const excerptRefs = new Set(excerpts.map((item) => item.ref));
+		stored = { ...source, selectionVersion: bundle.selectionVersion, availableRefs: bundle.availableRefs.filter((/** @type {any} */ item) => !excerptRefs.has(item.ref)), excerpts };
+		report.sources.push(/** @type {StoredSource} */ (stored));
+	}
+	if (!stored) throw new Error("Follow-up source could not be stored");
+	const savedSource = /** @type {StoredSource} */ (stored);
+	const refSet = new Set(savedSource.excerpts.map((/** @type {any} */ item) => item.ref));
+	if (observation.evidenceRefs.some((/** @type {string} */ ref) => !refSet.has(ref))) throw new Error("Follow-up citation is not stored in the originating report");
+	report.followups.push(structuredClone(observation));
+	await saveRunReport(report, { cwd, agentDirectory });
+	return readFollowupObservations(cwd, intervention.runId, { agentDirectory });
+}
+
+/** Read only validated observations from a report. @param {string} cwd @param {string} runId @param {{agentDirectory?:string}} [options] */
+export function readFollowupObservations(cwd, runId, { agentDirectory = getAgentDirectory() } = {}) {
+	const result = readRunReport(cwd, runId, { agentDirectory });
+	if (!result.report) throw new Error(result.warning ?? "Run report unavailable");
+	return result.report.followups.map((item) => structuredClone(item));
 }

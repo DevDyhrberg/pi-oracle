@@ -195,7 +195,7 @@ Store immutable intervention records under `<project-store>/interventions/<uuid>
 
 ### FollowupObservation
 
-`schemaVersion: 1`, `interventionId`, `sourceId`, `sourceFingerprint`, `opportunity` (`yes`, `no`, `unknown`), `exposure` (`verified`, `unknown`), `result` (`desired_behavior`, `recurrence`, `mixed`, `unknown`), `evidenceRefs`, `reason`, `limitations`.
+`schemaVersion: 1`, `interventionId`, `sourceId`, `sourceFingerprint`, `opportunity` (`yes`, `no`, `unknown`), `exposure` (`verified`, `unknown`), `result` (`desired_behavior`, `recurrence`, `mixed`, `unknown`), `evidenceRefs`, `reason`, `limitations`, and extension-owned `exposureRefs` (historical instruction event refs, empty unless exposure is verified) plus `scopeConfirmation` (null except for a partial intervention, where it records the caller-confirmed target scope). The judge never supplies `exposureRefs`; runtime proof must bind source ID/fingerprint and the intervention's applied file hash/target behavior, and must precede every cited behavior event in both event order and timestamp. Persist those proof excerpts so report reads can revalidate verified exposure. Negative mentions, mismatched versions, post-behavior instructions, or missing proof yield unknown exposure.
 
 - Use only behavior after `appliedAt`. A session crossing that time needs entry-level cutoff evidence; otherwise it is ineligible.
 - A selected later session is not automatically an opportunity or proof that the new guidance loaded. Exposure requires evidence of the applied instruction/version/configuration actually being available; timestamps/current disk contents alone are insufficient.

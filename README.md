@@ -1,10 +1,10 @@
-![WayneTech terminal: Oracle](docs/waynetech.svg)
+![ORACLE-01 terminal banner](docs/w-tec-sys.svg)
 
 # pi-oracle
 
 **Session retrospectives for [Pi](https://pi.dev).** `pi-oracle` adds `/retro` to help you spot where coding-agent sessions got stuck, where you had to repeat yourself, and what you could change before the next session.
 
-Part of **WayneTech**. For reviewing committed code, see [Black Casebook](https://github.com/DevDyhrberg/pi-black-casebook).
+For reviewing committed code, see [Black Casebook](https://github.com/DevDyhrberg/pi-black-casebook).
 
 ## Quick start
 

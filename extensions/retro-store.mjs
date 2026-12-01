@@ -24,6 +24,9 @@ export const RUN_REPORT_VERSION = 3;
 export const MAX_RUN_REPORT_BYTES = 4 * 1024 * 1024;
 export const MAX_CITED_EXCERPTS_PER_SOURCE = 24_000;
 export const MAX_STORED_MANIFEST_BYTES = 4_000;
+export const MAX_INTERVENTION_BYTES = 1024 * 1024;
+const MAX_INTERVENTION_FILES = 256;
+const MAX_VERIFICATION_COMMANDS = 256;
 const MAX_LISTED_RUNS = 1_000;
 const REPORT_FIELDS_V1 = ["schemaVersion", "runId", "projectKey", "createdAt", "updatedAt", "status", "sources", "evaluations", "scoringErrors", "candidates", "decisions", "guidance", "proposals", "outcomes", "followups", "warnings", "usage"];
 const REPORT_FIELDS_V2 = [...REPORT_FIELDS_V1, "reuseProvenance"];
@@ -87,6 +90,81 @@ function ensureStoreDirectories(agentDirectory, children) {
 		if (process.platform !== "win32") chmodSync(current, 0o700);
 	}
 	return { root: canonicalRoot, directory: current };
+}
+
+/** @param {string} cwd @param {string} interventionId @param {string} [agentDirectory] */
+export function interventionPathFor(cwd, interventionId, agentDirectory = getAgentDirectory()) {
+	if (!isUuid(interventionId)) throw new Error("Invalid intervention ID");
+	return join(dirname(projectStorePath(cwd, agentDirectory)), "interventions", `${interventionId}.json`);
+}
+
+/** Validate intervention provenance against its originating report. @param {unknown} value @param {any} report */
+function validateIntervention(value, report) {
+	if (!isRecord(value) || Object.keys(value).some((key) => !["schemaVersion", "interventionId", "runId", "candidateId", "kind", "scope", "appliedAt", "files", "status", "targetBehavior", "evidenceRefs", "baselineEvaluationRefs", "verification", "limitations"].includes(key)) || value.schemaVersion !== 1 || !isUuid(value.interventionId) || value.runId !== report.runId || typeof value.candidateId !== "string" || !["rule", "skill", "tool-plan", "check"].includes(value.kind) || !["repo", "global"].includes(value.scope) || !isoDate(value.appliedAt) || !["applied", "unchanged", "partial", "failed", "plan_saved"].includes(value.status) || typeof value.targetBehavior !== "string" || !value.targetBehavior.trim() || value.targetBehavior.length > 2_000 || !Array.isArray(value.files) || value.files.length > MAX_INTERVENTION_FILES || !Array.isArray(value.evidenceRefs) || value.evidenceRefs.some((ref) => typeof ref !== "string") || !Array.isArray(value.baselineEvaluationRefs) || value.baselineEvaluationRefs.some((ref) => typeof ref !== "string") || !isRecord(value.verification) || !["passed", "failed", "not_run", "unknown"].includes(value.verification.status) || !Array.isArray(value.verification.commands) || value.verification.commands.length > MAX_VERIFICATION_COMMANDS || !Array.isArray(value.limitations) || value.limitations.some((item) => typeof item !== "string" || item.length > 2_000)) throw new Error("Invalid intervention record or status");
+	const candidate = /** @type {any[]} */ (report.candidates).find((item) => item.id === value.candidateId);
+	const kindMatches = candidate && (candidate.implementation === "check" ? value.kind === "check" : candidate.implementation === "tool-plan" ? value.kind === "tool-plan" : candidate.implementation === "skill" ? value.kind === "skill" : candidate.implementation === "rule" ? value.kind === "rule" : candidate.implementation === "rule-or-skill" && ["rule", "skill"].includes(value.kind));
+	if (!candidate || !kindMatches || candidate.targetBehavior !== value.targetBehavior || report.decisions.find((/** @type {any} */ decision) => decision.candidateId === value.candidateId)?.decision !== "accepted" || value.scope === "global" && !report.guidance.some((/** @type {any} */ guidance) => guidance.candidateId === value.candidateId && guidance.scopeApproved) || value.evidenceRefs.length !== candidate.evidenceRefs.length || new Set(value.evidenceRefs).size !== candidate.evidenceRefs.length || value.evidenceRefs.some((ref) => !candidate.evidenceRefs.includes(ref))) throw new Error("Intervention candidate/evidence provenance mismatch");
+	const baselineRefs = new Set(/** @type {any[]} */ (candidate.observationRefs).map((ref) => `${ref.sourceId}:${ref.evaluationId}`));
+	if (value.baselineEvaluationRefs.length !== baselineRefs.size || new Set(value.baselineEvaluationRefs).size !== baselineRefs.size || value.baselineEvaluationRefs.some((ref) => !baselineRefs.has(ref))) throw new Error("Intervention baseline evaluation provenance mismatch");
+	for (const ref of /** @type {string[]} */ (candidate.evidenceRefs)) if (!(/** @type {any[]} */ (report.sources)).some((/** @type {any} */ source) => source.excerpts.some((/** @type {any} */ excerpt) => excerpt.ref === ref))) throw new Error("Intervention evidence is absent from the originating report");
+	for (const ref of /** @type {any[]} */ (candidate.observationRefs)) {
+		const evaluation = /** @type {any[]} */ (report.evaluations).find((item) => item.sourceId === ref.sourceId && `${item.sourceId}:${item.sourceFingerprint}` === ref.evaluationId);
+		if (!(/** @type {any[]} */ (evaluation?.observations ?? [])).some((observation) => observation.id === ref.observationId && observation.evidenceRefs.some((/** @type {string} */ evidence) => candidate.evidenceRefs.includes(evidence)))) throw new Error("Intervention evaluation provenance mismatch");
+	}
+	if (value.status === "plan_saved" && value.kind !== "tool-plan" || value.kind === "tool-plan" && ["applied", "unchanged"].includes(value.status) || value.status === "unchanged" && (!value.files.length || value.files.some((file) => file.afterHash === null || file.beforeHash === null || file.beforeHash !== file.afterHash)) || value.status === "applied" && (!value.files.length || value.files.some((file) => file.afterHash === null || file.beforeHash === file.afterHash)) || value.status === "partial" && (!value.files.length || value.files.every((file) => file.beforeHash !== null && file.afterHash !== null && file.beforeHash === file.afterHash)) || !value.files.length && value.status !== "failed") throw new Error("Intervention status does not match observed file states");
+	for (const file of value.files) if (!isRecord(file) || Object.keys(file).some((key) => !["path", "beforeHash", "afterHash"].includes(key)) || typeof file.path !== "string" || !isAbsolute(file.path) || (file.beforeHash !== null && (typeof file.beforeHash !== "string" || !/^[a-f0-9]{64}$/i.test(file.beforeHash))) || (file.afterHash !== null && (typeof file.afterHash !== "string" || !/^[a-f0-9]{64}$/i.test(file.afterHash)))) throw new Error("Invalid intervention file state");
+	if (new Set(value.verification.commands.map((command) => command?.toolCallId)).size !== value.verification.commands.length) throw new Error("Duplicate verification tool-call ID");
+	for (const command of value.verification.commands) if (!isRecord(command) || Object.keys(command).some((key) => !["toolCallId", "parentToolCallId", "command", "isVerification", "exitCode", "isError", "output"].includes(key)) || typeof command.toolCallId !== "string" || command.parentToolCallId !== undefined && command.parentToolCallId !== null && typeof command.parentToolCallId !== "string" || !command.toolCallId || typeof command.command !== "string" || command.command.length > 2_000 || typeof command.isVerification !== "boolean" || (command.exitCode !== null && !Number.isInteger(command.exitCode)) || (command.isError !== null && typeof command.isError !== "boolean") || typeof command.output !== "string" || command.output.length > 4_000) throw new Error("Invalid observed verification result");
+	if (value.verification.status === "not_run" && value.verification.commands.length || value.verification.status === "passed" && (!value.verification.commands.some((command) => command.isVerification) || value.verification.commands.some((command) => command.isVerification && (command.exitCode !== 0 || command.isError !== false))) || value.verification.status === "failed" && !value.verification.commands.some((command) => command.isVerification && (command.isError === true || command.exitCode !== null && command.exitCode !== 0)) || value.verification.status === "unknown" && (!value.verification.commands.length || value.verification.commands.filter((command) => command.isVerification).length > 0 && value.verification.commands.filter((command) => command.isVerification).every((command) => command.exitCode !== null && command.isError !== null && command.exitCode === 0 && command.isError === false))) throw new Error("Verification status is unsupported by observed results");
+	assertJsonSafe(value, "Intervention");
+	if (Buffer.byteLength(JSON.stringify(value), "utf8") > MAX_INTERVENTION_BYTES) throw new Error("Intervention exceeds 1 MiB");
+	return value;
+}
+
+/** Check intervention storage before an approved mutation without publishing a record. @param {string} cwd @param {string} [agentDirectory] */
+export function preflightInterventionStorage(cwd, agentDirectory = getAgentDirectory()) {
+	const { directory } = ensureStoreDirectories(agentDirectory, ["retro", projectKeyFor(cwd, agentDirectory), "interventions"]);
+	const probe = join(directory, `.intervention-probe.${randomUUID()}.tmp`);
+	let fd;
+	try { fd = openSync(probe, "wx", 0o600); fsyncSync(fd); closeSync(fd); fd = undefined; unlinkSync(probe); }
+	catch (error) { if (fd !== undefined) closeSync(fd); try { unlinkSync(probe); } catch { /* not created */ } throw error; }
+}
+
+/** Publish immutable intervention via exclusive hard-link publication, matching report storage. @param {unknown} record @param {{cwd:string,agentDirectory?:string,_testHooks?:{afterTempWrite?:()=>void}}} options */
+export function saveIntervention(record, { cwd, agentDirectory = getAgentDirectory(), _testHooks } ) {
+	const reportResult = isRecord(record) && typeof record.runId === "string" ? readRunReport(cwd, record.runId, { agentDirectory }) : undefined;
+	if (!reportResult?.report) throw new Error("Originating run report is unavailable");
+	const valid = validateIntervention(record, reportResult.report);
+	const directory = dirname(interventionPathFor(cwd, valid.interventionId, agentDirectory));
+	const path = interventionPathFor(cwd, valid.interventionId, agentDirectory);
+	const temp = join(directory, `.intervention.${randomUUID()}.tmp`);
+	let fd, tempCreated = false;
+	try {
+		ensureStoreDirectories(agentDirectory, ["retro", projectKeyFor(cwd, agentDirectory), "interventions"]);
+		assertSafeReportDestination(path);
+		fd = openSync(temp, "wx", 0o600); tempCreated = true; writeFileSync(fd, JSON.stringify(valid), "utf8"); fsyncSync(fd); closeSync(fd); fd = undefined;
+		if (process.platform !== "win32") chmodSync(temp, 0o600);
+		_testHooks?.afterTempWrite?.();
+		assertSafeReportDestination(path);
+		linkSync(temp, path); unlinkSync(temp); tempCreated = false;
+	} catch (error) {
+		if (fd !== undefined) closeSync(fd);
+		if (tempCreated) try { unlinkSync(temp); } catch { /* not published */ }
+		if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EEXIST") {
+			let recoveryPath;
+			try {
+				const recovery = ensureStoreDirectories(agentDirectory, ["retro", projectKeyFor(cwd, agentDirectory), "runs", valid.runId, "intervention-recovery"]);
+				recoveryPath = join(recovery.directory, `${valid.interventionId}.json`);
+				const recoveryTemp = join(recovery.directory, `.recovery.${randomUUID()}.tmp`);
+				const recoveryFd = openSync(recoveryTemp, "wx", 0o600);
+				try { writeFileSync(recoveryFd, JSON.stringify(valid), "utf8"); fsyncSync(recoveryFd); } finally { closeSync(recoveryFd); }
+				try { linkSync(recoveryTemp, recoveryPath); } finally { try { unlinkSync(recoveryTemp); } catch { /* published or already removed */ } }
+			} catch { recoveryPath = undefined; }
+			if (recoveryPath) throw new Error(`${error instanceof Error ? error.message : String(error)}; recoverable private intervention data saved at ${recoveryPath}`);
+		}
+		throw error;
+	}
+	return path;
 }
 
 /** @param {string} cwd @param {string} runId @param {string} [agentDirectory] */
@@ -245,7 +323,18 @@ export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()
 			applyIds.add(event.proposalId); assertJsonSafe(event, "Apply result");
 		}
 	}
-	for (const field of ["outcomes", "followups"]) if (report[field].length) throw new Error(`Run report ${field} must remain empty until its owning validator is available`);
+	if (new Set(/** @type {any[]} */ (report.outcomes).map((item) => item?.interventionId)).size !== report.outcomes.length) throw new Error("Duplicate intervention report link");
+	for (const link of report.outcomes) {
+		if (!isRecord(link) || Object.keys(link).length !== 1 || !isUuid(link.interventionId)) throw new Error("Invalid intervention report link");
+		const interventionPath = interventionPathFor(cwd, link.interventionId, agentDirectory);
+		assertSafeReportDestination(interventionPath);
+		const interventionStat = lstatSync(interventionPath);
+		if (!interventionStat.isFile() || interventionStat.size > MAX_INTERVENTION_BYTES) throw new Error("Intervention file exceeds safe storage bounds");
+		const intervention = JSON.parse(readFileSync(interventionPath, "utf8"));
+		if (intervention.interventionId !== link.interventionId) throw new Error("Intervention report link ID mismatch");
+		validateIntervention(intervention, /** @type {StoredRunReport} */ (report));
+	}
+	if (report.followups.length) throw new Error("Run report followups must remain empty until their owning validator is available");
 	if (report.schemaVersion >= 2 && (!Array.isArray(report.reuseProvenance) || report.reuseProvenance.some((item) => !isRecord(item) || Object.keys(item).some((key) => !["sourceId", "runId", "originalSourceId"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || !isUuid(item.runId) || typeof item.originalSourceId !== "string" || item.originalSourceId !== item.sourceId || !report.evaluations.some(/** @param {any} evaluation */ (evaluation) => evaluation.sourceId === item.sourceId)) || new Set(report.reuseProvenance.map((item) => item.sourceId)).size !== report.reuseProvenance.length)) throw new Error("Invalid reuse provenance");
 	for (const item of report.scoringErrors) {
 		if (!isRecord(item) || Object.keys(item).some((key) => !["sourceId", "code", "message"].includes(key)) || typeof item.sourceId !== "string" || !sources.has(item.sourceId) || typeof item.code !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(item.code) || typeof item.message !== "string" || !item.message || item.message.length > 500) throw new Error("Invalid scoring error metadata");
@@ -346,6 +435,7 @@ export async function saveRunReport(report, { cwd, agentDirectory = getAgentDire
 			const existing = readRunReport(cwd, valid.runId, { agentDirectory });
 			if (!existing.report) throw new Error(existing.warning ?? "Existing run report is invalid");
 			assertEvaluationAppendOnly(existing.report, valid);
+			if (valid.outcomes.length < existing.report.outcomes.length || existing.report.outcomes.some((item, index) => !isDeepStrictEqual(item, valid.outcomes[index]))) throw new Error("Existing intervention links are immutable and cannot be removed or replaced");
 		}
 		await atomicWrite(path, text, replaceExisting, _testHooks?.afterTempWrite);
 		return path;

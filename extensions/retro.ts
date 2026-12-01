@@ -3,7 +3,8 @@
  *
  * Usage:
  *   /retro                   Pick latest 10 (this repo) or one session from the /resume list
- *   /retro <session.jsonl>   Review a specific session file
+ *   /retro <session.jsonl>   Review a specific session file (use ./verify for a file named verify)
+ *   /retro verify           Evaluate later selected sessions against a private intervention
  */
 
 import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type SessionEntry, type SessionInfo, type Theme } from "@earendil-works/pi-coding-agent";
@@ -15,11 +16,13 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isExecutableCandidateV2, parseCandidatesObject, parseRetroCandidates, selectCandidateSynthesisInput, validateCandidateSynthesis, evidenceOriginsFor, type RetroCandidate, type RetroCandidatesPayload } from "./retro-parse.mjs";
-import { actionOptionsFor, formatFindingsList, formatInterventionSummary, formatScoreReport } from "./retro-ui.mjs";
+import { actionOptionsFor, formatFindingsList, formatInterventionSummary, formatScoreReport, formatFollowupReport } from "./retro-ui.mjs";
 import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot, selectEvidence, expandEvidence } from "./retro-evidence.mjs";
 import { buildEvaluationPrompt, parseEvaluationResponse, validateEvaluation, RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "./retro-review.mjs";
 import { runRetroModelCall } from "./retro-model";
-import { createRunReport, saveRunReport, saveIntervention, preflightInterventionStorage, findReusableEvaluation } from "./retro-store.mjs";
+import { createRunReport, saveRunReport, saveIntervention, preflightInterventionStorage, findReusableEvaluation, listRunReports, readIntervention, readRunReport, saveFollowupObservation } from "./retro-store.mjs";
+import { evaluateFollowupWithModel } from "./retro-followup-runner";
+import { summarizeFollowups, compareFollowupScores } from "./retro-followup.mjs";
 import { addCreateTarget, applyApprovedProposal, buildProposalPrompt, exactProposalPreview, guidanceInventory, guidanceTargetChoices, inspectGuidance, paginatePreview, readProposalTarget, trustedGuidanceTarget, validateTextProposal } from "./retro-proposals.mjs";
 
 const LATEST_COUNT = 10;
@@ -292,12 +295,13 @@ function sessionNotify(sessionPaths: string[] | undefined): string {
 
 async function withCancelDialog<T>(ctx: ExtensionCommandContext, controller: AbortController, work: () => Promise<T>, title = "Retro scoring in progress"): Promise<T> {
 	const dialogController = new AbortController();
+	const cancelLabel = title.toLowerCase().includes("follow-up") ? "Cancel follow-up" : "Cancel scoring";
 	let workFinished = false;
 	let dialogError: unknown;
 	let dialog: Promise<void> | undefined;
 	try {
-		dialog = Promise.resolve(ctx.ui.select(title, ["Cancel scoring"], { signal: dialogController.signal, timeout: 45 * 60 * 1000 })).then(
-			(choice) => { if (!workFinished) controller.abort(choice === "Cancel scoring" ? "cancelled" : "dismissed"); },
+		dialog = Promise.resolve(ctx.ui.select(title, [cancelLabel], { signal: dialogController.signal, timeout: 45 * 60 * 1000 })).then(
+			(choice) => { if (!workFinished) controller.abort(choice === cancelLabel ? "cancelled" : "dismissed"); },
 			(error) => { if (!workFinished) { dialogError = error; controller.abort("dialog-failed"); } },
 		);
 		await Promise.resolve();
@@ -618,9 +622,135 @@ export default function (pi: ExtensionAPI) {
 		};
 	});
 
+	async function runRetroVerify(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
+		if (!ctx.isIdle() || !ctx.hasUI || ctx.mode !== "tui") {
+			ctx.ui.notify(ctx.mode !== "tui" ? `/retro verify requires TUI mode; no session data was sent.` : "/retro verify requires an idle interactive session.", "warning");
+			return;
+		}
+		if (retroRunning) { ctx.ui.notify("Retro is already running.", "warning"); return; }
+		retroRunning = true;
+		try {
+			const stored = listRunReports(ctx.cwd);
+			const entries: Array<{ intervention: any; runId: string }> = [];
+			for (const report of stored.reports) for (const link of report.outcomes as any[]) {
+				try { entries.push({ intervention: readIntervention(ctx.cwd, link.interventionId), runId: report.runId }); } catch { /* Corrupt/missing intervention remains visible through the unreadable-report count. */ }
+			}
+			const options = entries.map(({ intervention }) => `${intervention.status} — ${intervention.targetBehavior} — ${intervention.kind}/${intervention.scope} (${intervention.appliedAt.slice(0, 10)}; ${intervention.interventionId.slice(0, 8)}; verification ${intervention.verification.status}${intervention.status === "plan_saved" ? "; plan only, not implemented" : intervention.status === "failed" ? "; failed, excluded" : intervention.status === "unchanged" ? "; unchanged, excluded" : intervention.status === "partial" ? "; requires exact scope confirmation" : ""})`);
+			const chosen = await ctx.ui.select(`Current project's private interventions${stored.warnings.length ? ` (${stored.warnings.length} unreadable report(s))` : ""}`, options.length ? options : ["No readable intervention records"]);
+			if (!chosen || !options.includes(chosen)) return;
+			const selected = entries[options.indexOf(chosen)];
+			const originResult = readRunReport(ctx.cwd, selected.runId);
+			if (!originResult.report) throw new Error(originResult.warning ?? "Originating intervention report unavailable");
+			let origin: any = originResult.report;
+			let sources: Record<string, any> = Object.fromEntries(origin.sources.map((source: any) => [source.sourceId, source]));
+			const exclusions: string[] = stored.warnings.map((warning) => `Unreadable local history: ${warning}`);
+			let savedCount = 0, duplicateCount = 0, excludedCount = 0, saveFailureCount = 0, cancelled = false, progressFailure = false;
+			const selectedObservations = () => origin.followups.filter((item: any) => item.interventionId === selected.intervention.interventionId);
+			const safetyRelevant = origin.candidates.some((candidate: any) => candidate.id === selected.intervention.candidateId && candidate.impact === "safety");
+			const render = (comparisons: any[] = []) => {
+				const all = selectedObservations();
+				const summary = summarizeFollowups(selected.intervention, all, { sources, safetyRelevant });
+				const evidence: Record<string, string> = {};
+				for (const source of Object.values(sources) as any[]) for (const excerpt of source.excerpts ?? []) {
+					try { evidence[excerpt.ref] = truncate(JSON.parse(excerpt.text).text ?? excerpt.text, 360); }
+					catch { evidence[excerpt.ref] = truncate(excerpt.text, 360); }
+				}
+				return { summary, display: formatFollowupReport({ intervention: selected.intervention, summary, observations: all, exclusions, comparisons, evidence }) };
+			};
+			const publishReport = (comparisons: any[] = []) => {
+				const { summary, display } = render(comparisons);
+				pi.sendMessage({ customType: RETRO_FINDINGS_TYPE, content: display, display: true });
+				return summary;
+			};
+			if (selected.intervention.status !== "applied" && selected.intervention.status !== "partial") {
+				exclusions.push(`${selected.intervention.status}: not an implemented eligible change; no evaluation request was sent.`);
+				publishReport();
+				ctx.ui.notify("Intervention is ineligible; persisted observations shown without claiming effectiveness.", "warning");
+				return;
+			}
+			const confirmedPartialScope = selected.intervention.status === "partial" ? await ctx.ui.input("Confirm exact target behavior scope before evaluation", selected.intervention.targetBehavior) : undefined;
+			if (selected.intervention.status === "partial" && confirmedPartialScope !== selected.intervention.targetBehavior) {
+				exclusions.push("Partial intervention scope was not explicitly confirmed."); publishReport();
+				ctx.ui.notify("Partial intervention was not evaluated; exact scope confirmation is required.", "warning"); return;
+			}
+			const later = sortSessionsByActivity(await SessionManager.list(ctx.cwd)).filter((session) => session.modified.getTime() >= Date.parse(selected.intervention.appliedAt));
+			if (!later.length) { exclusions.push("No later sessions found in the current canonical project."); publishReport(); ctx.ui.notify("No later sessions; persisted follow-up remains unverified.", "warning"); return; }
+			const mode = await ctx.ui.select("Select later project sessions to verify", [MODE_LATEST, MODE_PICK]);
+			if (!mode) { exclusions.push("Session selection cancelled."); publishReport(); return; }
+			let chosenSessions: SessionInfo[];
+			if (mode === MODE_LATEST) chosenSessions = later.slice(0, LATEST_COUNT);
+			else {
+				const { labels, pathByLabel } = sessionOptions(later);
+				const label = await ctx.ui.select("Select later sessions (current project only)", labels);
+				if (!label) { exclusions.push("Session selection cancelled."); publishReport(); return; }
+				const path = pathByLabel.get(label);
+				chosenSessions = later.filter((session) => session.path === path);
+			}
+			const controller = new AbortController();
+			let sessionClosing = false;
+			const shutdown = pi.on("session_shutdown", () => { sessionClosing = true; controller.abort(); });
+			ctx.ui.setStatus("retro", "Verifying follow-up…");
+			try {
+				await withCancelDialog(ctx, controller, async () => {
+					for (const [index, session] of chosenSessions.entries()) {
+						if (controller.signal.aborted) break;
+						ctx.ui.setStatus("retro", `Verifying ${index + 1}/${chosenSessions.length}…`);
+						try {
+							const result = await extractJsonl(realpathSync(session.path));
+							if (selectedObservations().some((item: any) => item.sourceFingerprint === result.snapshot.fingerprint)) { duplicateCount++; exclusions.push(`${session.path}: duplicate source fingerprint; existing observation reused, not counted again.`); continue; }
+							const proofEvents = result.events.filter((event: any) => event.kind === "instruction" && event.timestamp && Date.parse(event.timestamp) >= Date.parse(selected.intervention.appliedAt));
+							const exposureProof = proofEvents.length ? { sourceId: result.snapshot.sourceId, sourceFingerprint: result.snapshot.fingerprint, evidenceRefs: proofEvents.map((event: any) => event.ref) } : undefined;
+							const evaluated = await evaluateFollowupWithModel({ ctx, intervention: selected.intervention, sourceResult: result, exposureProof, confirmedPartialScope, safetyRelevant, signal: controller.signal });
+							if (evaluated.excluded) { excludedCount++; exclusions.push(`${session.path}: excluded — ${evaluated.excluded}`); continue; }
+							if (!evaluated.observation) { excludedCount++; exclusions.push(`${session.path}: excluded — no validated observation`); continue; }
+							if (evaluated.safetyRecurrence) ctx.ui.notify(`Safety recurrence observed for ${selected.intervention.targetBehavior} in ${basename(session.path)}; outcome counts remain independently deduplicated.`, "error");
+							try {
+								await saveFollowupObservation(ctx.cwd, selected.intervention.interventionId, evaluated.observation, { source: evaluated.source, bundle: evaluated.bundle, exposureEvents: evaluated.exposureEvents, persistedEvents: evaluated.persistedEvents, judgeRequests: evaluated.judgeRequests });
+							} catch (error) { saveFailureCount++; exclusions.push(`${session.path}: save failure — ${truncate(error instanceof Error ? error.message : String(error), 240)}`); continue; }
+							savedCount++;
+							const refreshed = readRunReport(ctx.cwd, selected.runId);
+							if (!refreshed.report) throw new Error(refreshed.warning ?? "Saved follow-up report could not be reloaded");
+							origin = refreshed.report;
+						sources = Object.fromEntries(origin.sources.map((source: any) => [source.sourceId, source]));
+						} catch (error) {
+							if (controller.signal.aborted) break;
+							if (error instanceof Error && /save|storage|report/i.test(error.message)) saveFailureCount++;
+							else excludedCount++;
+							exclusions.push(`${session.path}: ${error instanceof Error && /save|storage|report/i.test(error.message) ? "save failure" : "evaluation/exclusion"} — ${truncate(error instanceof Error ? error.message : String(error), 240)}`);
+						}
+					}
+				}, "Retro follow-up in progress");
+			} catch (error) {
+				if (controller.signal.reason === "dialog-failed") { progressFailure = true; exclusions.push(`Progress dialog failure: ${truncate(error instanceof Error ? error.message : String(error), 240)}`); }
+				else if (controller.signal.aborted) cancelled = true;
+				else exclusions.push(`Follow-up workflow failure: ${truncate(error instanceof Error ? error.message : String(error), 240)}`);
+			} finally { shutdown(); ctx.ui.setStatus("retro", undefined); }
+			cancelled ||= controller.signal.aborted;
+			if (sessionClosing) return;
+			const current = readRunReport(ctx.cwd, selected.runId);
+			if (current.report) { origin = current.report; sources = Object.fromEntries(origin.sources.map((source: any) => [source.sourceId, source])); }
+			const all = selectedObservations();
+			const baselineRefs = new Set(selected.intervention.baselineEvaluationRefs);
+			const afterFingerprints = new Set(all.map((item: any) => item.sourceFingerprint));
+			const cohorts: any[] = [];
+			const addScoreCohort = (evaluation: any, phase: "before" | "after") => cohorts.push({ ...evaluation, dimensions: Object.fromEntries(evaluation.dimensions.map((dimension: any) => [dimension.id, dimension.score])), sourceFingerprint: evaluation.sourceFingerprint, phase, taskMix: "unknown" });
+			for (const evaluation of origin.evaluations) if (baselineRefs.has(`${evaluation.sourceId}:${evaluation.sourceId}:${evaluation.sourceFingerprint}`)) addScoreCohort(evaluation, "before");
+			for (const report of listRunReports(ctx.cwd).reports) for (const evaluation of report.evaluations) if (afterFingerprints.has(evaluation.sourceFingerprint)) addScoreCohort(evaluation, "after");
+			const comparisons = compareFollowupScores(cohorts);
+			const { summary } = render(comparisons);
+			publishReport(comparisons);
+			ctx.ui.notify(`${cancelled ? "Follow-up cancelled" : progressFailure ? "Follow-up incomplete" : "Follow-up complete"}: ${savedCount} saved, ${duplicateCount} duplicate, ${excludedCount} excluded, ${saveFailureCount} save failures; ${summary.state} (${summary.counts.qualifying} exposed/applicable outcomes).`, cancelled || progressFailure || saveFailureCount ? "warning" : savedCount ? "info" : "warning");
+		} catch (error) { ctx.ui.notify(`Follow-up remains unverified: ${truncate(error instanceof Error ? error.message : String(error), 400)}`, "warning"); }
+		finally { retroRunning = false; ctx.ui.setStatus("retro", undefined); }
+	}
+
 	pi.registerCommand("retro", {
 		description: "Retrospective — latest 10 repo sessions or pick one like /resume",
 		handler: async (args, ctx) => {
+			if (args.trim() === "verify") {
+				await runRetroVerify(pi, ctx);
+				return;
+			}
 			if (!ctx.isIdle()) {
 				ctx.ui.notify("Agent is busy. Wait for the current turn to finish, then run /retro.", "warning");
 				return;

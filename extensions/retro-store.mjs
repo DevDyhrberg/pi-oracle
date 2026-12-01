@@ -533,8 +533,8 @@ export function readIntervention(cwd, interventionId, { agentDirectory = getAgen
 	return validateIntervention(raw, result.report);
 }
 
-/** Persist a validated observation and only the bounded source excerpts it cites in the originating report. @param {string} cwd @param {string} interventionId @param {any} observation @param {{source:any,bundle:any,exposureEvents?:any[],persistedEvents:any[],agentDirectory?:string}} options */
-export async function saveFollowupObservation(cwd, interventionId, observation, { source, bundle, exposureEvents = [], persistedEvents, agentDirectory = getAgentDirectory() }) {
+/** Persist a validated observation and only the bounded source excerpts it cites in the originating report. @param {string} cwd @param {string} interventionId @param {any} observation @param {{source:any,bundle:any,exposureEvents?:any[],persistedEvents:any[],judgeRequests?:any[],agentDirectory?:string}} options */
+export async function saveFollowupObservation(cwd, interventionId, observation, { source, bundle, exposureEvents = [], persistedEvents, judgeRequests = [], agentDirectory = getAgentDirectory() }) {
 	const intervention = readIntervention(cwd, interventionId, { agentDirectory });
 	const result = readRunReport(cwd, intervention.runId, { agentDirectory });
 	if (!result.report) throw new Error(result.warning ?? "Originating report unavailable");
@@ -566,6 +566,9 @@ export async function saveFollowupObservation(cwd, interventionId, observation, 
 	const refSet = new Set(savedSource.excerpts.map((/** @type {any} */ item) => item.ref));
 	if (observation.evidenceRefs.some((/** @type {string} */ ref) => !refSet.has(ref))) throw new Error("Follow-up citation is not stored in the originating report");
 	report.followups.push(structuredClone(observation));
+	const usage = /** @type {{requests:any[]}} */ (report.usage);
+	usage.requests ??= [];
+	for (const request of judgeRequests) usage.requests.push({ sourceId: source.sourceId, requestIndex: request.requestIndex, requested: { ...request.requested, responseModel: request.requested.responseModel ?? null }, reported: request.reported, usage: request.usage ? { status: "available", value: request.usage } : { status: "unavailable" } });
 	await saveRunReport(report, { cwd, agentDirectory });
 	return readFollowupObservations(cwd, intervention.runId, { agentDirectory });
 }

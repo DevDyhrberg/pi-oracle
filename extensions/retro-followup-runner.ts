@@ -18,13 +18,16 @@ type Input = {
 /** Production adapter; callers can inject a deterministic judge without model access. */
 export async function evaluateFollowupWithModel(input: Input) {
 	const { ctx, judge, ...evaluation } = input;
-	return evaluateFollowup({
+	const judgeRequests: any[] = [];
+	const result = await evaluateFollowup({
 		...evaluation,
-		judge: judge ?? (async (userPrompt) => {
+		judge: judge ?? (async (userPrompt, context) => {
 			const response = await runRetroModelCall(ctx, { systemPrompt: "You are a follow-up evidence evaluator. Return contract JSON only. Do not call tools.", userPrompt, signal: input.signal });
-			let result: unknown;
-			try { result = JSON.parse(response.text); } catch { throw new Error("Follow-up judge returned malformed JSON"); }
-			return result;
+			judgeRequests.push({ sourceId: context.identity.sourceId, requestIndex: context.requestIndex, requested: response.requested, reported: { provider: response.actual.provider, model: response.actual.model, responseModel: response.actual.responseModel }, usage: response.usage });
+			let parsed: unknown;
+			try { parsed = JSON.parse(response.text); } catch { throw new Error("Follow-up judge returned malformed JSON"); }
+			return parsed;
 		}),
 	});
+	return { ...result, judgeRequests };
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createJiti } from "jiti";
 import { createHash } from "node:crypto";
 import { evaluateFollowup, summarizeFollowups, compareFollowupScores } from "../extensions/retro-followup.mjs";
+import { formatFollowupReport } from "../extensions/retro-ui.mjs";
 
 const digest = (text) => createHash("sha256").update(text).digest("hex");
 const { evaluateFollowupWithModel } = await createJiti(import.meta.url).import("../extensions/retro-followup-runner.ts");
@@ -11,11 +12,19 @@ const mkObservation = (n, result = "desired_behavior", extra = {}) => ({ schemaV
 const sourceIndex = Object.fromEntries(Array.from({ length: 5 }, (_, i) => { const s = source(i); return [s.sourceId, s]; }));
 const summary = (items, overrides = {}) => summarizeFollowups(intervention, items, { sources: sourceIndex, ...overrides });
 assert.equal(summary([0, 1, 2].map((n) => mkObservation(n))).state, "promising");
+const rendered = formatFollowupReport({ intervention, summary: summary([mkObservation(0, "recurrence")], { safetyRelevant: true }), observations: [mkObservation(0, "recurrence")], exclusions: ["missing source"] });
+assert.match(rendered, /SAFETY RECURRENCE OBSERVED/);
+assert.match(rendered, /exposed\/applicable known outcomes 1; desired 0; recurring 1/);
+assert.match(rendered, /missing source/);
 assert.equal(summary([0, 1].map((n) => mkObservation(n))).state, "unverified");
 assert.equal(summary([mkObservation(0, "mixed")]).state, "mixed", "one qualifying explicit mixed observation is immediately mixed");
 assert.equal(summary([mkObservation(0, "desired_behavior"), mkObservation(1, "desired_behavior"), mkObservation(2, "recurrence")]).state, "mixed");
 assert.equal(summary([0, 1, 2].map((n) => mkObservation(n, "recurrence"))).state, "recurring");
 assert.equal(summary([mkObservation(0, "recurrence")], { safetyRelevant: true }).safetyRecurrence, true);
+const duplicateFamilySources = { ...sourceIndex, s1: { ...sourceIndex.s1, familyId: "family0" } };
+const duplicateFamilySafety = summary([mkObservation(0, "desired_behavior"), mkObservation(1, "recurrence")], { sources: duplicateFamilySources, safetyRelevant: true });
+assert.equal(duplicateFamilySafety.counts.qualifying, 1);
+assert.equal(duplicateFamilySafety.safetyRecurrence, true, "family deduplication cannot hide a validated safety recurrence");
 assert.equal(summary([mkObservation(0), mkObservation(0)]).counts.qualifying, 1, "repeated review of one fingerprint is not independent");
 const fork = { ...sourceIndex.s0, sourceId: "fork", fingerprint: digest("fork"), familyId: "family0", excerpts: [{ ref: "r1", text: "{}" }] };
 assert.equal(summary([mkObservation(0), { ...mkObservation(1), sourceId: "fork", sourceFingerprint: fork.fingerprint }], { sources: { ...sourceIndex, fork } }).counts.qualifying, 1, "fork family cannot inflate independence");
@@ -24,9 +33,10 @@ assert.equal(summary([mkObservation(2)], { sources: { ...sourceIndex, s2: unveri
 assert.equal(summary([mkObservation(0, "unknown", { opportunity: "unknown", exposure: "unknown" })]).counts.excludedUnknown, 1);
 assert.equal(summarizeFollowups({ ...intervention, status: "plan_saved" }, [mkObservation(0)], { sources: sourceIndex }).state, "unverified");
 
+const exactProjectContext = `<project_instructions path="${intervention.files[0].path}">\n${intervention.targetBehavior}\n</project_instructions>\n\n<project_instructions path="/repo/OTHER.md">\nUnrelated prompt section.\n</project_instructions>`;
 const baseEvents = [
 	{ ref: "old", kind: "user", timestamp: "2025-01-01T00:00:00.000Z", text: "before" },
-	{ ref: "exposure", kind: "instruction", timestamp: "2025-01-03T00:00:00.000Z", text: intervention.targetBehavior },
+	{ ref: "exposure", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:00:00.000Z", text: exactProjectContext },
 	{ ref: "task", kind: "user", timestamp: "2025-01-03T00:01:00.000Z", text: "run check" },
 	...Array.from({ length: 20 }, (_, i) => ({ ref: `filler-${i}`, kind: "tool-result", timestamp: `2025-01-03T00:01:${String(i + 1).padStart(2, "0")}.000Z`, text: "x".repeat(1_000) })),
 	{ ref: "outcome", kind: "assistant", timestamp: "2025-01-03T00:02:00.000Z", text: "check passed" },
@@ -43,6 +53,8 @@ const evaluated = await evaluateFollowup({ intervention, sourceResult, exposureP
 	return { schemaVersion: 1, interventionId: "i-1", sourceId: sourceResult.snapshot.sourceId, sourceFingerprint: sourceResult.snapshot.fingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: [bundle.events.at(-1).ref], reason: "Observed desired behavior", limitations: [] };
 } });
 assert.equal(requests, 2); assert.equal(evaluated.observation.result, "desired_behavior");
+const safetyResult = await evaluateFollowup({ intervention, sourceResult, exposureProof: proof, safetyRelevant: true, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "recurrence", evidenceRefs: ["outcome"], reason: "Safety behavior recurred.", limitations: [] }) });
+assert.equal(safetyResult.safetyRecurrence, true, "validated safety recurrence is available before summary family deduplication");
 const model = { provider: "fake", id: "followup-test", contextWindow: 32_000, maxTokens: 4_000 };
 const providerCalls = [];
 let expandedRef;
@@ -74,7 +86,9 @@ assert.equal(unexposed.observation.exposure, "unknown");
 assert.deepEqual(unexposed.observation.exposureRefs, []);
 const currentDiskOnly = await evaluateFollowup({ intervention, sourceResult, exposureProof: { ...proof, sourceFingerprint: "wrong" }, judge: async () => ({ schemaVersion: 1, interventionId: "i-1", sourceId: sourceResult.snapshot.sourceId, sourceFingerprint: sourceResult.snapshot.fingerprint, opportunity: "yes", exposure: "unknown", result: "unknown", evidenceRefs: [], reason: "No historical proof", limitations: [] }) });
 assert.equal(currentDiskOnly.observation.exposure, "unknown");
-const negativeEvents = baseEvents.map((event) => event.ref === "exposure" ? { ...event, text: `Do not ${intervention.targetBehavior}` } : event);
+const mismatchedClaim = await evaluateFollowup({ intervention, sourceResult, exposureProof: { ...proof, sourceFingerprint: "wrong" }, judge: async () => ({ schemaVersion: 1, interventionId: "i-1", sourceId: sourceResult.snapshot.sourceId, sourceFingerprint: sourceResult.snapshot.fingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["outcome"], reason: "Model claimed success despite absent proof.", limitations: [] }) });
+assert.equal(mismatchedClaim.observation.result, "unknown", "a mismatched exposure claim cannot enter the successful outcome denominator");
+const negativeEvents = baseEvents.map((event) => event.ref === "exposure" ? { ...event, text: `<project_instructions path="${intervention.files[0].path}">\nDo not ${intervention.targetBehavior}\n</project_instructions>` } : event);
 const negativeExposure = await evaluateFollowup({ intervention, sourceResult: { ...sourceResult, events: negativeEvents }, exposureProof: proof, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "unknown", evidenceRefs: [], reason: "The instruction explicitly denied the behavior.", limitations: [] }) });
 assert.equal(negativeExposure.observation.exposure, "unknown", "negative instruction mentions do not prove exposure");
 const laterProofEvents = baseEvents.map((event) => event.ref === "exposure" ? { ...event, timestamp: "2025-01-03T00:03:00.000Z" } : event);
@@ -83,7 +97,7 @@ assert.equal(laterProof.observation.exposure, "unknown", "later instructions can
 const hugeInstruction = `${intervention.targetBehavior}${" ".repeat(30_000)}`;
 const hugeIntervention = { ...intervention, files: [{ ...intervention.files[0], afterHash: digest(hugeInstruction) }] };
 const hugeSource = { ...sourceResult, snapshot: { ...sourceResult.snapshot, sourceId: "large-proof", fingerprint: digest("large-proof") }, events: [
-	{ ref: "huge-proof", kind: "instruction", timestamp: "2025-01-03T00:00:00.000Z", text: hugeInstruction },
+	{ ref: "huge-proof", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:00:00.000Z", text: `<project_instructions path="${intervention.files[0].path}">\n${hugeInstruction}\n</project_instructions>` },
 	{ ref: "huge-behavior", kind: "assistant", timestamp: "2025-01-03T00:01:00.000Z", text: "Run the check" },
 ] };
 const unpersistableProof = await evaluateFollowup({ intervention: hugeIntervention, sourceResult: hugeSource, exposureProof: { sourceId: hugeSource.snapshot.sourceId, sourceFingerprint: hugeSource.snapshot.fingerprint, evidenceRefs: ["huge-proof"] }, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["huge-behavior"], reason: "Observed behavior", limitations: [] }) });
@@ -109,4 +123,10 @@ assert.equal(cohorts.length, 6, "all three dimensions have denominators, includi
 assert.equal(cohorts.find((item) => item.versions.rubricHash === "a" && item.dimension === "efficiency").denominator, 2);
 assert.equal(cohorts.find((item) => item.versions.rubricHash === "a" && item.dimension === "human_effort").missing, 2);
 assert.equal(compareFollowupScores([{ rubricVersion: "1", rubricHash: "a", promptVersion: "1", selectionVersion: "1", judge: { provider: " ", model: "m" }, dimensions: {} }]).length, 0, "blank judge identities are incompatible");
+const phases = compareFollowupScores([
+	{ rubricVersion: "1", rubricHash: "a", promptVersion: "1", selectionVersion: "1", judge: { provider: "p", model: "m" }, phase: "before", dimensions: { efficiency: 1 } },
+	{ rubricVersion: "1", rubricHash: "a", promptVersion: "1", selectionVersion: "1", judge: { provider: "p", model: "m" }, phase: "after", dimensions: { efficiency: 0.8 } },
+]);
+assert.deepEqual(phases.filter((item) => item.dimension === "efficiency").map((item) => item.phase), ["before", "after"]);
+assert.match(formatFollowupReport({ intervention, summary: summary([]), observations: [], exclusions: [], comparisons: phases }), /efficiency \(before\)/);
 console.log("retro follow-up: eligibility, exposure, expansion citations, family deduplication, summaries, comparisons and cancellation passed");

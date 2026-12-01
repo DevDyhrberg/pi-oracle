@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot } from "../extensions/retro-evidence.mjs";
 import {
 	MAX_RUN_REPORT_BYTES, createRunReport, evaluationCacheKey, findReusableEvaluation, getAgentDirectory,
-	listRunReports, projectKeyFor, projectStorePath, readRunReport, reportPathFor, saveRunReport,
+	listRunReports, projectKeyFor, projectStorePath, readRunReport, reportPathFor, saveRunReport, saveIntervention, preflightInterventionStorage,
 } from "../extensions/retro-store.mjs";
 import { PROMPT_VERSION, RUBRIC_HASH, RUBRIC_VERSION } from "../extensions/retro-review.mjs";
 import { SELECTION_VERSION } from "../extensions/retro-evidence-selection.mjs";
@@ -113,8 +113,59 @@ try {
 	candidateReport.sources.push(candidateSource); candidateReport.evaluations.push(candidateEvaluation);
 	const candidatePayload = validateCandidateSynthesis({ schemaVersion: 2, candidates: [{ id: "trigger-check", title: "Run the check", severity: 1, category: "tools", implementation: "rule", evidence: "Observed a failed check.", why: "The trigger was missed.", change: "Run the check when requested.", observationRefs: [{ sourceId: candidateSource.sourceId, evaluationId: `${candidateSource.sourceId}:${candidateSource.fingerprint}`, observationId: "failed-check" }], evidenceRefs: [ref], rootCause: "missed_trigger", hypothesis: "The trigger may be unclear.", targetBehavior: "Run the check when the trigger occurs." }] }, [{ sourceId: candidateSource.sourceId, sessionId: candidateSource.sessionId, familyId: candidateSource.familyId, familyUncertain: false, evaluationId: `${candidateSource.sourceId}:${candidateSource.fingerprint}`, evidenceOrigins: evidenceOriginsFor(candidateSource.excerpts), observations: candidateEvaluation.observations }]);
 	candidateReport.candidates = candidatePayload.candidates;
-	candidateReport.decisions = [{ candidateId: "trigger-check", decision: "skipped" }];
+	candidateReport.decisions = [{ candidateId: "trigger-check", decision: "accepted" }];
 	await saveRunReport(candidateReport, { cwd, agentDirectory });
+	const intervention = { schemaVersion: 1, interventionId: "4f4d75ac-223f-4d93-b277-b96d1f099425", runId: candidateReport.runId, candidateId: "trigger-check", kind: "rule", scope: "repo", appliedAt: "2025-01-02T00:00:00.000Z", files: [{ path: join(cwd, "AGENTS.md"), beforeHash: "b".repeat(64), afterHash: "a".repeat(64) }], status: "applied", targetBehavior: candidatePayload.candidates[0].targetBehavior, evidenceRefs: [ref], baselineEvaluationRefs: [`${candidateSource.sourceId}:${candidateSource.sourceId}:${candidateSource.fingerprint}`], verification: { status: "not_run", commands: [] }, limitations: [] };
+	preflightInterventionStorage(cwd, agentDirectory);
+	const interventionPath = saveIntervention(intervention, { cwd, agentDirectory });
+	assert.equal(JSON.parse(readFileSync(interventionPath, "utf8")).status, "applied");
+	assert.throws(() => saveIntervention(intervention, { cwd, agentDirectory }), /EEXIST/);
+	const badIntervention = { ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0123", evidenceRefs: ["forged"] };
+	assert.throws(() => saveIntervention(badIntervention, { cwd, agentDirectory }), /candidate\/evidence provenance/);
+	assert.throws(() => saveIntervention({ ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e012d", baselineEvaluationRefs: ["fabricated-evaluation"] }, { cwd, agentDirectory }), /baseline evaluation provenance/);
+	assert.throws(() => saveIntervention({ ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0124", status: "unknown" }, { cwd, agentDirectory }), /status/);
+	assert.throws(() => saveIntervention({ ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0125" }, { cwd, agentDirectory, _testHooks: { afterTempWrite() { throw new Error("injected torn write"); } } }), /injected torn write/);
+	assert.ok(!existsSync(join(dirname(interventionPath), "74f4d30a-5e2a-4f4d-bbef-19d50f9e0125.json")), "failed temp publication leaves no torn record");
+	assert.ok(existsSync(join(dirname(reportPathFor(cwd, candidateReport.runId, agentDirectory)), "intervention-recovery", "74f4d30a-5e2a-4f4d-bbef-19d50f9e0125.json")), "failed immutable publication retains a private recovery copy");
+	const changedPath = join(cwd, "changed-after-write.md"); writeFileSync(changedPath, "new bytes retained");
+	assert.throws(() => saveIntervention({ ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e012a", files: [{ path: changedPath, beforeHash: "b".repeat(64), afterHash: "a".repeat(64) }] }, { cwd, agentDirectory, _testHooks: { afterTempWrite() { throw new Error("post-write persistence failure"); } } }), /post-write persistence failure/);
+	assert.equal(readFileSync(changedPath, "utf8"), "new bytes retained", "outcome persistence failure never rolls back or deletes user data");
+	candidateReport.outcomes.push({ interventionId: intervention.interventionId });
+	await saveRunReport(candidateReport, { cwd, agentDirectory });
+	assert.deepEqual(readRunReport(cwd, candidateReport.runId, { agentDirectory }).report.outcomes, candidateReport.outcomes, "intervention links validate after report reload");
+	const planCandidate = { ...structuredClone(candidatePayload.candidates[0]), id: "plan-only", implementation: "tool-plan" };
+	candidateReport.candidates.push(planCandidate); candidateReport.decisions.push({ candidateId: planCandidate.id, decision: "accepted" });
+	await saveRunReport(candidateReport, { cwd, agentDirectory });
+	const outcomeCases = [
+		{ id: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0126", status: "unchanged", kind: "rule", files: [{ path: join(cwd, "AGENTS.md"), beforeHash: "a".repeat(64), afterHash: "a".repeat(64) }] },
+		{ id: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0127", status: "partial", kind: "rule", files: [{ path: join(cwd, "AGENTS.md"), beforeHash: "b".repeat(64), afterHash: "c".repeat(64) }] },
+		{ id: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0128", status: "failed", kind: "rule", files: [] },
+		{ id: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0129", status: "plan_saved", kind: "tool-plan", candidateId: planCandidate.id, files: [{ path: join(cwd, "plan.md"), beforeHash: null, afterHash: "d".repeat(64) }], limitations: ["Plan only; not an implemented tool."] },
+		{ id: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0132", status: "failed", kind: "tool-plan", candidateId: planCandidate.id, files: [] },
+		{ id: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0133", status: "partial", kind: "tool-plan", candidateId: planCandidate.id, files: [{ path: join(cwd, "plan.md"), beforeHash: "e".repeat(64), afterHash: "f".repeat(64) }] },
+	];
+	for (const item of outcomeCases) {
+		const record = { ...intervention, interventionId: item.id, candidateId: item.candidateId ?? intervention.candidateId, kind: item.kind, status: item.status, files: item.files, limitations: item.limitations ?? [] };
+		saveIntervention(record, { cwd, agentDirectory }); candidateReport.outcomes.push({ interventionId: item.id });
+	}
+	const observedFailure = { ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e012b", verification: { status: "failed", commands: [{ toolCallId: "verify-call-1", parentToolCallId: null, command: "npm test", isVerification: true, exitCode: 1, isError: false, output: "1 failed" }] } };
+	saveIntervention(observedFailure, { cwd, agentDirectory }); candidateReport.outcomes.push({ interventionId: observedFailure.interventionId });
+	const observedPass = { ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e0134", verification: { status: "passed", commands: [{ toolCallId: "verify-call-2", parentToolCallId: "parent-call", command: "npm test", isVerification: true, exitCode: 0, isError: false, output: "passed" }] } };
+	saveIntervention(observedPass, { cwd, agentDirectory }); candidateReport.outcomes.push({ interventionId: observedPass.interventionId });
+	assert.throws(() => saveIntervention({ ...intervention, interventionId: "74f4d30a-5e2a-4f4d-bbef-19d50f9e012c", verification: { status: "passed", commands: [] } }, { cwd, agentDirectory }), /unsupported by observed results/);
+	await saveRunReport(candidateReport, { cwd, agentDirectory });
+	const outcomeReload = readRunReport(cwd, candidateReport.runId, { agentDirectory }).report;
+	assert.deepEqual(outcomeReload.outcomes, candidateReport.outcomes, "all intervention links survive validation after reload");
+	const removedInterventionLink = structuredClone(candidateReport); removedInterventionLink.outcomes.pop();
+	await assert.rejects(() => saveRunReport(removedInterventionLink, { cwd, agentDirectory }), /intervention links are immutable/);
+	const outcomeStatuses = outcomeReload.outcomes.map(({ interventionId }) => JSON.parse(readFileSync(join(dirname(interventionPath), `${interventionId}.json`), "utf8")).status);
+	assert.deepEqual(outcomeStatuses, ["applied", "unchanged", "partial", "failed", "plan_saved", "failed", "partial", "applied", "applied"]);
+	const loadedVerificationFailure = JSON.parse(readFileSync(join(dirname(interventionPath), `${observedFailure.interventionId}.json`), "utf8"));
+	assert.equal(loadedVerificationFailure.verification.commands[0].toolCallId, "verify-call-1", "verification result remains correlated to its observed tool call");
+	assert.equal(loadedVerificationFailure.verification.status, "failed");
+	const loadedVerificationPass = JSON.parse(readFileSync(join(dirname(interventionPath), `${observedPass.interventionId}.json`), "utf8"));
+	assert.equal(loadedVerificationPass.verification.commands[0].parentToolCallId, "parent-call", "nested verification calls retain parent-call correlation");
+	assert.equal(loadedVerificationPass.verification.status, "passed", "a pass is accepted only with a correlated zero exit and no error");
 	const candidateRoundTrip = readRunReport(cwd, candidateReport.runId, { agentDirectory }).report;
 	assert.deepEqual(candidateRoundTrip.candidates, candidatePayload.candidates);
 	assert.deepEqual(candidateRoundTrip.decisions, candidateReport.decisions);
@@ -212,7 +263,7 @@ try {
 	await assert.rejects(() => saveRunReport(transcript, { cwd, agentDirectory }));
 	for (const field of ["candidates", "decisions", "guidance", "proposals", "outcomes", "followups"]) {
 		const invalid = structuredClone(report); invalid[field] = [{ unvalidated: true }];
-		const expected = field === "candidates" ? /Invalid persisted candidate/ : field === "decisions" ? /Invalid candidate decision/ : field === "guidance" ? /Invalid current guidance inspection snapshot/ : field === "proposals" ? /Invalid stored text proposal/ : /must remain empty/;
+		const expected = field === "candidates" ? /Invalid persisted candidate/ : field === "decisions" ? /Invalid candidate decision/ : field === "guidance" ? /Invalid current guidance inspection snapshot/ : field === "proposals" ? /Invalid stored text proposal/ : field === "outcomes" ? /Invalid intervention report link/ : /remain empty/;
 		await assert.rejects(() => saveRunReport(invalid, { cwd, agentDirectory }), expected);
 	}
 	const invalidScoringError = structuredClone(report); invalidScoringError.scoringErrors = [{ unvalidated: true }];

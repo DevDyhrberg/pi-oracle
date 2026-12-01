@@ -1,3 +1,9 @@
+/** @param {{status:string,verification:{status:string}}} intervention */
+export function formatInterventionSummary(intervention) {
+	const status = intervention.status === "plan_saved" ? "plan-only" : intervention.status;
+	return `Intervention ${status}; verification ${intervention.verification.status}.`;
+}
+
 /** @param {{status?:string,evaluations: any[], scoringErrors: any[], sources: any[],warnings?:any[]}} report @param {any[]} bundles */
 export function formatScoreReport(report, bundles = /** @type {any[]} */ ([])) {
 	const rows = report.evaluations.map((evaluation) => {

@@ -1,5 +1,5 @@
 import { parseRetroCandidates, validateCandidateSynthesis, selectCandidateSynthesisInput, evidenceOriginsFor, isExecutableCandidateV2 } from "../extensions/retro-parse.mjs";
-import { actionOptionsFor, formatFindingsList } from "../extensions/retro-ui.mjs";
+import { actionOptionsFor, formatFindingsList, formatInterventionSummary } from "../extensions/retro-ui.mjs";
 
 /** @type {{ name: string; text: string; count: number | null }} */
 const fixtures = [
@@ -193,6 +193,7 @@ for (const text of [
 	}
 }
 
+if (formatInterventionSummary({ status: "plan_saved", verification: { status: "not_run" } }) !== "Intervention plan-only; verification not_run.") throw new Error("plan-only outcome summary must not imply implementation");
 if (!formatFindingsList([toolPlan]).includes("plan only (no build or installation)")) {
 	console.error("FAIL tool plan findings: missing plan-only label");
 	failed++;

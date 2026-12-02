@@ -35,7 +35,8 @@ const REPORT_FIELDS_V3 = [...REPORT_FIELDS_V2, "previewDecisions", "applyResults
 const STATUSES = new Set(["scoring", "review_ready", "partial", "cancelled", "failed", "complete"]);
 const SECRET_KEY = /^(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password)$/i;
 const SECRET_TEXT = /-----BEGIN (?:OPENSSH |RSA |DSA |EC )?PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+\/-]+=*/i;
-const SECRET_ASSIGNMENT = /\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password)\s*[:=]\s*(?!["']?\[REDACTED\])(?:"[^"]+"|'[^']+'|[^\s,;}]+)/i;
+// Evidence excerpts can be JSON strings containing the redactor's quoted marker.
+const SECRET_ASSIGNMENT = /\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password)\s*[:=]\s*(?!["']?\[REDACTED\]|\\"\[REDACTED\]\\")(?:"[^"]+"|'[^']+'|[^\s,;}]+)/i;
 // Known credential patterns only; arbitrary sensitive prose cannot be detected comprehensively.
 const writeQueues = new Map();
 /** @param {string} text */

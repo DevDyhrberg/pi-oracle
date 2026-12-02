@@ -357,10 +357,15 @@ try {
 	}
 	const hugeManifest = structuredClone(report); hugeManifest.sources[0].availableRefs = [{ ref: "x".repeat(4_001) }];
 	await assert.rejects(() => saveRunReport(hugeManifest, { cwd, agentDirectory }), /manifest exceeds/);
-	for (const secret of ["Authorization: Bearer raw-secret-fixture", "api_key=raw-secret-fixture"]) {
+	for (const secret of ["Authorization: Bearer raw-secret-fixture", "api_key=raw-secret-fixture", JSON.stringify({ text: 'password="raw-secret-fixture"' })]) {
 		const credential = structuredClone(report); credential.sources[0].excerpts[0].text = secret;
-		await assert.rejects(() => saveRunReport(credential, { cwd, agentDirectory }));
+		await assert.rejects(() => saveRunReport(credential, { cwd, agentDirectory }), /credential-bearing text/);
 	}
+	const redacted = createRunReport(cwd, { agentDirectory });
+	const redactedExcerpt = { ref, text: JSON.stringify({ kind: "tool-result", text: 'password="[REDACTED]"' }) };
+	redacted.sources.push({ ...structuredClone(source), excerpts: [redactedExcerpt] });
+	await saveRunReport(redacted, { cwd, agentDirectory });
+	assert.deepEqual(readRunReport(cwd, redacted.runId, { agentDirectory }).report?.sources[0].excerpts, [redactedExcerpt]);
 	assert.ok(!readFileSync(path, "utf8").includes("raw-secret-fixture"));
 
 	// Unsupported evaluations remain byte-for-byte untouched and cannot be reused.

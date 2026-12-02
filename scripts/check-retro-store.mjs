@@ -7,6 +7,7 @@ import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot } from "../exte
 import {
 	MAX_RUN_REPORT_BYTES, createRunReport, evaluationCacheKey, findReusableEvaluation, getAgentDirectory,
 	listRunReports, projectKeyFor, projectStorePath, readRunReport, reportPathFor, saveRunReport, saveIntervention, preflightInterventionStorage, saveFollowupObservation, readFollowupObservations,
+	planRunReportPrune, pruneRunReports,
 } from "../extensions/retro-store.mjs";
 import { PROMPT_VERSION, RUBRIC_HASH, RUBRIC_VERSION } from "../extensions/retro-review.mjs";
 import { SELECTION_VERSION } from "../extensions/retro-evidence-selection.mjs";
@@ -136,6 +137,50 @@ try {
 	candidateReport.outcomes.push({ interventionId: intervention.interventionId });
 	await saveRunReport(candidateReport, { cwd, agentDirectory });
 	assert.deepEqual(readRunReport(cwd, candidateReport.runId, { agentDirectory }).report.outcomes, candidateReport.outcomes, "intervention links validate after report reload");
+	// Prune only old, unreferenced reports without implementation or recovery history.
+	const pruneCwd = join(temp, "prune-project"); mkdirSync(pruneCwd);
+	const pruneOptions = { agentDirectory, now: Date.parse("2025-03-01T00:00:00Z") };
+	const savePruneFixture = async (now, update = () => {}) => {
+		const fixture = createRunReport(pruneCwd, { agentDirectory, now });
+		fixture.status = "review_ready";
+		update(fixture);
+		return { fixture, path: await saveRunReport(fixture, { cwd: pruneCwd, agentDirectory }) };
+	};
+	const old = "2025-01-01T00:00:00Z";
+	const recent = await savePruneFixture(old, (item) => { item.updatedAt = "2025-02-20T00:00:00Z"; });
+	const recoveryRun = await savePruneFixture(old);
+	mkdirSync(join(dirname(recoveryRun.path), "intervention-recovery"));
+	const origin = await savePruneFixture(old);
+	const referrer = await savePruneFixture(old, (item) => {
+		item.sources.push({ ...source, cwd: pruneCwd }); item.evaluations.push(evaluation);
+		item.reuseProvenance.push({ sourceId: source.sourceId, originalSourceId: source.sourceId, runId: origin.fixture.runId });
+	});
+	const implementation = await savePruneFixture(old, (item) => {
+		item.sources.push({ ...candidateSource, cwd: pruneCwd }); item.evaluations.push(candidateEvaluation);
+		item.candidates = candidatePayload.candidates; item.decisions = candidateReport.decisions;
+	});
+	const oldest = await savePruneFixture(old);
+	const newest = [];
+	for (let i = 1; i <= 10; i++) newest.push(await savePruneFixture(new Date(Date.parse(old) + i * 86_400_000)));
+	const preview = planRunReportPrune(pruneCwd, pruneOptions);
+	assert.equal(preview.total, 16);
+	assert.deepEqual(new Set(preview.eligible.map((item) => item.id)), new Set([oldest.fixture.runId, referrer.fixture.runId]));
+	assert.ok(existsSync(oldest.path), "preview does not delete anything");
+	oldest.fixture.warnings.push("changed after preview");
+	await saveRunReport(oldest.fixture, { cwd: pruneCwd, agentDirectory });
+	assert.equal(pruneRunReports(pruneCwd, preview, pruneOptions).changed, true);
+	assert.ok(existsSync(referrer.path), "a stale preview deletes nothing");
+	const corrupt = await savePruneFixture(old);
+	writeFileSync(corrupt.path, "not JSON");
+	assert.throws(() => planRunReportPrune(pruneCwd, pruneOptions), /Unreadable report/);
+	assert.ok(existsSync(oldest.path));
+	rmSync(dirname(corrupt.path), { recursive: true });
+	const approved = planRunReportPrune(pruneCwd, pruneOptions);
+	assert.deepEqual(pruneRunReports(pruneCwd, approved, pruneOptions), { changed: false, removed: 2, bytes: approved.eligible.reduce((sum, item) => sum + item.file.size, 0), failed: 0 });
+	assert.ok(!existsSync(dirname(oldest.path)) && !existsSync(referrer.path));
+	assert.ok([origin, recent, recoveryRun, implementation, ...newest].every((item) => existsSync(item.path)));
+	assert.ok(existsSync(interventionPath), "other projects are not affected");
+
 	const followupSnapshot = { sourceId: "src_followup_fixture", sessionId: "followup-session", familyId: "followup-family", path: null, cwd, leafId: null, cutoff: { entryId: "followup-outcome", line: 4, byteLength: null, capturedAt: "2025-02-01T00:00:00.000Z" }, fingerprint: "f".repeat(64), warnings: [], selectionVersion: SELECTION_VERSION };
 	const longOutcomeText = `Check passed ${"y".repeat(30_000)}`;
 	const followupEvents = [

@@ -3,8 +3,9 @@
  *
  * Usage:
  *   /retro                   Pick latest 10 (this repo) or one session from the /resume list
- *   /retro <session.jsonl>   Review a specific session file (use ./verify for a file named verify)
+ *   /retro <session.jsonl>   Review a specific session file (use ./ for names matching subcommands)
  *   /retro verify           Evaluate later selected sessions against a private intervention
+ *   /retro prune            Preview and optionally delete old reports for this project
  */
 
 import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type SessionEntry, type SessionInfo, type Theme } from "@earendil-works/pi-coding-agent";
@@ -20,7 +21,7 @@ import { actionOptionsFor, formatFindingsList, formatInterventionSummary, format
 import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot, selectEvidence, expandEvidence } from "./retro-evidence.mjs";
 import { buildEvaluationPrompt, parseEvaluationResponse, validateEvaluation, RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "./retro-review.mjs";
 import { runRetroModelCall } from "./retro-model";
-import { createRunReport, saveRunReport, saveIntervention, preflightInterventionStorage, findReusableEvaluation, listRunReports, readIntervention, readRunReport, saveFollowupObservation } from "./retro-store.mjs";
+import { createRunReport, saveRunReport, saveIntervention, preflightInterventionStorage, findReusableEvaluation, listRunReports, readIntervention, readRunReport, saveFollowupObservation, countStoredRunReports, planRunReportPrune, pruneRunReports, PRUNE_KEEP_RUNS, PRUNE_MIN_AGE_DAYS, PRUNE_REMINDER_COUNT } from "./retro-store.mjs";
 import { evaluateFollowupWithModel } from "./retro-followup-runner";
 import { summarizeFollowups, compareFollowupScores } from "./retro-followup.mjs";
 import { addCreateTarget, applyApprovedProposal, buildProposalPrompt, exactProposalPreview, guidanceInventory, guidanceTargetChoices, inspectGuidance, paginatePreview, readProposalTarget, trustedGuidanceTarget, validateTextProposal } from "./retro-proposals.mjs";
@@ -291,6 +292,14 @@ function sessionNotify(sessionPaths: string[] | undefined): string {
 		return `Retro: ${basename(sessionPaths[0])}`;
 	}
 	return `Retro: ${sessionPaths.length} sessions in this repo.`;
+}
+
+function pruneReminderFor(cwd: string): string {
+	try {
+		const count = countStoredRunReports(cwd);
+		if (count >= PRUNE_REMINDER_COUNT) return `${count} reports stored for this project. Run /retro prune to review cleanup options.`;
+	} catch { /* An optional count must not interrupt a retrospective. */ }
+	return "";
 }
 
 async function withCancelDialog<T>(ctx: ExtensionCommandContext, controller: AbortController, work: () => Promise<T>, title = "Retro scoring in progress"): Promise<T> {
@@ -747,7 +756,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("retro", {
-		description: "Retrospective — latest 10 repo sessions or pick one like /resume",
+		description: "Review repo sessions, verify an intervention, or prune old reports",
 		handler: async (args, ctx) => {
 			if (args.trim() === "verify") {
 				await runRetroVerify(pi, ctx);
@@ -762,7 +771,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (ctx.mode !== "tui") {
-				ctx.ui.notify(`/retro scoring is unsupported in ${ctx.mode} mode because dialog cancellation and dismissal cannot be guaranteed; no selectors opened and no session data was sent. Use TUI mode.`, "error");
+				ctx.ui.notify(`/retro is unsupported in ${ctx.mode} mode because dialog cancellation and dismissal cannot be guaranteed; no selectors opened and no session data was sent. Use TUI mode.`, "error");
 				return;
 			}
 			if (retroRunning) {
@@ -772,6 +781,30 @@ export default function (pi: ExtensionAPI) {
 
 			retroRunning = true;
 			try {
+			if (args.trim() === "prune") {
+				const controller = new AbortController();
+				const shutdown = pi.on("session_shutdown", () => controller.abort());
+				const sessionId = ctx.sessionManager.getSessionId();
+				try {
+					const plan = planRunReportPrune(ctx.cwd);
+					const retention = `The newest ${PRUNE_KEEP_RUNS}, reports from the last ${PRUNE_MIN_AGE_DAYS} days, and protected history are kept.`;
+					if (!plan.eligible.length) {
+						ctx.ui.notify(`${plan.total} stored reports for this project; none eligible for pruning. ${retention}`, "info");
+						return;
+					}
+					const bytes = plan.eligible.reduce((sum, { file }) => sum + file.size, 0);
+					const approved = await ctx.ui.confirm("Prune old Oracle reports?", `Permanently delete ${plan.eligible.length} of ${plan.total} stored reports (${bytes.toLocaleString()} bytes, including scores and evidence)? ${retention} Pi sessions and project files are not changed.`, { signal: controller.signal });
+					if (!approved || controller.signal.aborted || ctx.sessionManager.getSessionId() !== sessionId || !ctx.isIdle()) return;
+					const result = pruneRunReports(ctx.cwd, plan);
+					if (result.changed) ctx.ui.notify("Report storage changed after the preview. Nothing was deleted; run /retro prune again.", "warning");
+					else ctx.ui.notify(`Pruned ${result.removed} reports (${result.bytes.toLocaleString()} bytes).${result.failed ? ` ${result.failed} could not be removed.` : ""}`, result.failed ? "warning" : "info");
+				} catch {
+					if (!controller.signal.aborted) ctx.ui.notify("Could not safely preview or prune Oracle reports. Check for unreadable reports or intervention records.", "error");
+				} finally { shutdown(); }
+				return;
+			}
+			const startingPruneReminder = pruneReminderFor(ctx.cwd);
+			if (startingPruneReminder) ctx.ui.notify(startingPruneReminder, "info");
 			const agentDirectory = agentDir();
 			const writingForAgentsDir = findWritingForAgents(agentDirectory, ctx.cwd);
 
@@ -984,7 +1017,8 @@ export default function (pi: ExtensionAPI) {
 				const displayCandidates = candidates.map((candidate) => ({ ...candidate, evidence: `${candidate.evidence}\nSource sessions: ${candidate.observationRefs?.map((ref) => { const source = report.sources.find((item) => item.sourceId === ref.sourceId); return source?.name ?? source?.sessionId ?? ref.sourceId; }).join(", ") ?? "unknown"}` }));
 				const display = candidates.length ? `${scoreDisplay}\n\n${formatFindingsList(displayCandidates)}\n\nImplementation is agent-assisted; this is not an exact preapproved diff. Recurrence is code-derived; limitations are shown per finding.` : scoreDisplay;
 				const summary = formatScoreSummary(report, candidates.map(({ title }) => title), reused, findingsUnavailable);
-				ctx.ui.notify(`Report saved. ${report.evaluations.length} scored, ${errors.length} failed, ${reused} reused; ${candidates.length} grouped findings.`, "info");
+				const newPruneReminder = startingPruneReminder ? "" : pruneReminderFor(ctx.cwd);
+				ctx.ui.notify(`Report saved. ${report.evaluations.length} scored, ${errors.length} failed, ${reused} reused; ${candidates.length} grouped findings.${newPruneReminder ? ` ${newPruneReminder}` : ""}`, "info");
 				pi.sendMessage({ customType: RETRO_FINDINGS_TYPE, content: display, display: true, details: { summary } });
 				const actionSessionIsCurrent = () => !sessionClosing && !workflow.signal.aborted && ctx.sessionManager.getSessionId() === runSessionId;
 				const saveDecision = async (candidateId: string, decision: "accepted" | "skipped" | "cancelled") => { report.decisions.push({ candidateId, decision }); report.updatedAt = new Date().toISOString(); await saveRunReport(report, { cwd: ctx.cwd }); return actionSessionIsCurrent(); };

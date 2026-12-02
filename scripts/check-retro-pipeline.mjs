@@ -204,7 +204,11 @@ async function scenario(name, opts = {}) {
 				if (title.startsWith("Current project's private interventions")) return Promise.resolve(choices.find((choice) => choice.startsWith("applied")) ?? choices[0]);
 				if (title === "Select later project sessions to verify") return Promise.resolve(choices[0]);
 				if (title === "Retro follow-up in progress") { opts.verifyProgressSignal = uiOptions.signal; if (opts.cancelVerify) return Promise.resolve("Cancel follow-up"); return new Promise((resolve) => uiOptions.signal.addEventListener("abort", () => resolve(undefined), { once: true })); }
-				if (title === "What should /retro review?") { selectorCalls++; return Promise.resolve(opts.pick ? choices[1] : choices[0]); }
+				if (title === "What should /retro review?") {
+					selectorCalls++;
+					opts.pruneReminderAtPicker = notices.find(({ text }) => text.includes("/retro prune"))?.text;
+					return Promise.resolve(opts.pick ? choices[1] : choices[0]);
+				}
 				if (title === "Select a session (/resume list for this repo)") { selectorCalls++; return Promise.resolve(opts.pick ? choices.at(-1) : choices[0]); }
 				if (title === "Select later sessions (current project only)") return Promise.resolve(choices[0]);
 				if (dialogChoice) return dialogChoice;
@@ -243,7 +247,11 @@ async function scenario(name, opts = {}) {
 					uiOptions.signal.addEventListener("abort", () => resolve(undefined), { once: true });
 				});
 			},
-			confirm: async (title, _message) => {
+			confirm: async (title, message) => {
+				if (title === "Prune old Oracle reports?") {
+					opts.prunePreview = message;
+					return opts.approvePrune === true;
+				}
 				if (title === "Approve exact proposal") {
 					if (opts.failApprovalSave && !opts.reportLink) {
 						const reportRelative = [...fileBytes(scenarioAgentDir).keys()].find((path) => path.startsWith("retro/") && path.endsWith("/report.json"));
@@ -361,6 +369,11 @@ async function scenario(name, opts = {}) {
 		if (opts.gitOverflow) { const overflow = join(cwd, "overflow-fixture"); mkdirSync(overflow); for (let i = 0; i < 257; i++) writeFileSync(join(overflow, `dirty-${i}.txt`), "fixture"); }
 	}
 	process.env.PI_CODING_AGENT_DIR = scenarioAgentDir;
+	for (let i = 0; i < (opts.seedOldReports ?? 0); i++) {
+		const report = reports.createRunReport(cwd, { agentDirectory: scenarioAgentDir, now: new Date(Date.UTC(2020, 0, i + 1)) });
+		report.status = "review_ready";
+		await reports.saveRunReport(report, { cwd, agentDirectory: scenarioAgentDir });
+	}
 	const projectBefore = fileBytes(cwd), agentBefore = fileBytes(scenarioAgentDir);
 	if (opts.gitHelperFixture && existsSync(opts.gitHelperMarker)) unlinkSync(opts.gitHelperMarker);
 	const lifecycle = (event) => extension.handlers.get(event) ?? [];
@@ -418,6 +431,29 @@ try {
 	assert.ok(live.messages[0].content.includes("Historical instruction context unavailable"));
 	assert.ok(live.statuses.at(-1) === undefined);
 	assert.equal(live.opts.progressSignal.aborted, true, "successful completion programmatically closes the progress dialog");
+	assert.ok(live.notices.every(({ text }) => !text.includes("/retro prune")), "no reminder below the threshold");
+
+	const alreadyAtThreshold = await scenario("prune-reminder-before-picker", { pick: true, seedOldReports: reports.PRUNE_REMINDER_COUNT });
+	assert.match(alreadyAtThreshold.opts.pruneReminderAtPicker, new RegExp(`^${reports.PRUNE_REMINDER_COUNT} reports stored .* /retro prune`));
+	assert.equal(alreadyAtThreshold.notices.filter(({ text }) => text.includes("/retro prune")).length, 1, "don't repeat the reminder after saving");
+	const pruneFlow = await scenario("prune-reminder", { seedOldReports: reports.PRUNE_REMINDER_COUNT - 1 });
+	assert.ok(pruneFlow.notices.some(({ text }) => text.startsWith("Report saved.") && text.includes(`${reports.PRUNE_REMINDER_COUNT} reports stored`) && text.includes("/retro prune")), "first reach of the threshold is announced on save");
+	assert.equal(pruneFlow.opts.prunePreview, undefined, "the reminder does not open a confirmation");
+	const beforePrune = fileBytes(pruneFlow.cwd);
+	const agentDirBeforePrune = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = pruneFlow.agentDirectory;
+	try {
+		assert.equal(reports.countStoredRunReports(pruneFlow.cwd), 20);
+		await pruneFlow.command.handler("prune", pruneFlow.ctx);
+		assert.match(pruneFlow.opts.prunePreview, /Permanently delete 10 of 20 stored reports .* bytes/);
+		assert.equal(reports.countStoredRunReports(pruneFlow.cwd), 20, "declining keeps all reports");
+		pruneFlow.opts.approvePrune = true;
+		await pruneFlow.command.handler("prune", pruneFlow.ctx);
+		assert.ok(pruneFlow.notices.some(({ text }) => text.includes("Pruned 10 reports")));
+		assert.equal(reports.countStoredRunReports(pruneFlow.cwd), 10);
+		assert.equal(pruneFlow.calls.length, 1, "prune makes no new model requests");
+		assert.deepEqual(fileBytes(pruneFlow.cwd), beforePrune, "prune leaves project files and session fixtures alone");
+	} finally { process.env.PI_CODING_AGENT_DIR = agentDirBeforePrune; }
 
 	// Escape/dialog failure, active-request cancellation, shutdown and replacement all clean up safely.
 	for (const opts of [{ cancel: true }, { dialogError: true }]) {

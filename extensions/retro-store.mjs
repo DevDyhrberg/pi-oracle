@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -29,6 +29,10 @@ export const MAX_INTERVENTION_BYTES = 1024 * 1024;
 const MAX_INTERVENTION_FILES = 256;
 const MAX_VERIFICATION_COMMANDS = 256;
 const MAX_LISTED_RUNS = 1_000;
+export const PRUNE_REMINDER_COUNT = 20;
+export const PRUNE_KEEP_RUNS = 10;
+export const PRUNE_MIN_AGE_DAYS = 30;
+const PRUNE_MIN_AGE_MS = PRUNE_MIN_AGE_DAYS * 24 * 60 * 60 * 1_000;
 const REPORT_FIELDS_V1 = ["schemaVersion", "runId", "projectKey", "createdAt", "updatedAt", "status", "sources", "evaluations", "scoringErrors", "candidates", "decisions", "guidance", "proposals", "outcomes", "followups", "warnings", "usage"];
 const REPORT_FIELDS_V2 = [...REPORT_FIELDS_V1, "reuseProvenance"];
 const REPORT_FIELDS_V3 = [...REPORT_FIELDS_V2, "previewDecisions", "applyResults"];
@@ -376,13 +380,18 @@ export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()
 	return /** @type {StoredRunReport} */ (report);
 }
 
-/** @param {string} path */
-function assertSafeReportDestination(path) {
-	for (let current = dirname(path); ; current = dirname(current)) {
+/** @param {string} directory */
+function assertSafeDirectoryAncestors(directory) {
+	for (let current = directory; ; current = dirname(current)) {
 		const stat = lstatSync(current);
 		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Unsafe report ancestor: ${current}`);
 		if (current === dirname(current)) break;
 	}
+}
+
+/** @param {string} path */
+function assertSafeReportDestination(path) {
+	assertSafeDirectoryAncestors(dirname(path));
 	try {
 		const stat = lstatSync(path);
 		if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) throw new Error("Unsafe report destination (symlink, non-file, or hardlink)");
@@ -530,6 +539,82 @@ export function listRunReports(cwd, { agentDirectory = getAgentDirectory() } = {
 	} catch (error) {
 		return { reports: [], warnings: [`Could not list run reports: ${error instanceof Error ? error.message : String(error)}`] };
 	}
+}
+
+/** @param {string} directory */
+function listStoreEntries(directory) {
+	try {
+		assertSafeDirectoryAncestors(directory);
+		return readdirSync(directory, { withFileTypes: true });
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return [];
+		throw error;
+	}
+}
+
+/** @param {string} directory */
+function storedRunIds(directory) {
+	return listStoreEntries(directory).filter((entry) => {
+		if (!entry.isDirectory() || !isUuid(entry.name)) return false;
+		try { lstatSync(join(directory, entry.name, "report.json")); return true; }
+		catch (error) {
+			if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return false;
+			throw error;
+		}
+	}).map((entry) => entry.name);
+}
+
+/** Count report files without loading their contents or applying the history listing cap. @param {string} cwd */
+export function countStoredRunReports(cwd) {
+	return storedRunIds(projectStorePath(cwd)).length;
+}
+
+/** @param {string} path */
+function reportFileIdentity(path) {
+	assertSafeReportDestination(path);
+	const { dev, ino, size, mtimeMs, ctimeMs } = lstatSync(path);
+	return { dev, ino, size, mtimeMs, ctimeMs };
+}
+
+/** Preview only. Unreadable records may protect other runs, so fail closed rather than guessing. @param {string} cwd @param {{agentDirectory?:string,now?:number}} [options] */
+export function planRunReportPrune(cwd, { agentDirectory = getAgentDirectory(), now = Date.now() } = {}) {
+	const directory = projectStorePath(cwd, agentDirectory);
+	const runs = storedRunIds(directory).map((id) => {
+		const path = join(directory, id, "report.json");
+		const file = reportFileIdentity(path);
+		const { report } = readRunReport(cwd, id, { agentDirectory });
+		if (!report) throw new Error("Unreadable report; cannot determine which runs are safe to delete");
+		const protectedRun = writeQueues.has(path) || report.status === "scoring" || /** @type {any[]} */ (report.decisions).some((item) => item.decision === "accepted") ||
+			[report.guidance, report.proposals, report.outcomes, report.followups, ...(report.schemaVersion === 3 ? [report.previewDecisions, report.applyResults] : [])].some((items) => items.length) ||
+			readdirSync(dirname(path)).some((name) => name !== "report.json");
+		return { id, file, createdAt: Date.parse(report.createdAt), updatedAt: Date.parse(report.updatedAt), protectedRun, references: "reuseProvenance" in report ? report.reuseProvenance.map((item) => item.runId) : [] };
+	}).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+	const retained = new Set(runs.filter((run, index) => index < PRUNE_KEEP_RUNS || run.protectedRun || run.updatedAt >= now - PRUNE_MIN_AGE_MS || run.createdAt >= now - PRUNE_MIN_AGE_MS).map((run) => run.id));
+	for (const entry of listStoreEntries(join(dirname(directory), "interventions"))) {
+		const id = entry.name.slice(0, -5);
+		if (!entry.name.endsWith(".json") || !isUuid(id)) continue;
+		retained.add(readIntervention(cwd, id, { agentDirectory }).runId);
+	}
+	// Keep referenced runs even if their referrer is eligible: a partial prune must not break provenance.
+	for (const run of runs) for (const reference of run.references) retained.add(reference);
+	return { directory, total: runs.length, eligible: runs.filter((run) => !retained.has(run.id)).map(({ id, file }) => ({ id, file })) };
+}
+
+/** Recheck the approved preview, then delete only report files (never recursively). @param {string} cwd @param {ReturnType<typeof planRunReportPrune>} plan @param {{agentDirectory?:string,now?:number}} [options] */
+export function pruneRunReports(cwd, plan, options) {
+	const current = planRunReportPrune(cwd, options);
+	if (!isDeepStrictEqual(current, plan)) return { changed: true, removed: 0, bytes: 0, failed: 0 };
+	let removed = 0, bytes = 0, failed = 0;
+	for (const { id, file } of current.eligible) {
+		const dir = join(current.directory, id), path = join(dir, "report.json");
+		try {
+			if (writeQueues.has(path) || !isDeepStrictEqual(reportFileIdentity(path), file) || readdirSync(dir).some((name) => name !== "report.json")) { failed++; continue; }
+			unlinkSync(path);
+			removed++; bytes += file.size;
+		} catch { failed++; continue; }
+		try { rmdirSync(dir); } catch { /* Leave the directory if anything else appeared or removal fails. */ }
+	}
+	return { changed: false, removed, bytes, failed };
 }
 
 /** Cache key includes all contract inputs and is unavailable unless judge identity is known. @param {{sourceFingerprint:string,rubricHash:string,promptVersion:string,selectionVersion:string,judge:{provider:string|null,model:string|null}}} input */

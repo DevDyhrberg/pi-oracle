@@ -48,6 +48,12 @@ Scoring, finding synthesis, drafting, and follow-up use tool-free requests to Pi
 
 Reports are saved as `retro/<project-key>/runs/<run-id>/report.json` and change records as `retro/<project-key>/interventions/<intervention-id>.json`, under `~/.pi/agent` or `PI_CODING_AGENT_DIR` if configured. There is no database. Oracle doesn't upload these files automatically, but reports can contain excerpts and guidance, so inspect them before sharing. Only sessions still available in Pi's local files can be picked.
 
+### Prune saved reports
+
+If the project already has **20 or more stored reports**, `/retro` shows the count and suggests `/retro prune` before scoring starts. If the run reaches the threshold, the reminder appears when the report is saved instead. Nothing is deleted automatically.
+
+Run `/retro prune` in an idle Pi terminal to preview how many reports and bytes would be removed. Oracle keeps the newest **10** runs, reports created or updated in the last **30 days**, implementation and follow-up history, recovery data, and reports referenced by another run. If it can't read a report or intervention record safely, it won't prune. After confirmation, eligible reports and their stored scores and evidence are permanently deleted. Pi sessions, project files, and other projects' reports are unaffected. To review a file literally named `prune`, use `/retro ./prune`.
+
 ## Cutting a release
 
 On GitHub, open **Actions → Release → Run workflow** and leave the branch set to `main`. Choose `patch`, `minor`, or `major` to bump the version, or `current` if the version was already bumped but not released. The workflow runs CI checks before pushing the version bump (if any) and tag, publishes a GitHub Release with generated notes, and then advances `stable` to the released commit. It does not publish to npm.

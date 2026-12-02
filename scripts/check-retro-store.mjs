@@ -141,11 +141,12 @@ try {
 	const followupEvents = [
 		{ ref: "followup-task", kind: "user", timestamp: "2025-01-03T00:00:00.000Z", text: "Run the check" },
 		...Array.from({ length: 20 }, (_, i) => ({ ref: `followup-pressure-${i}`, kind: "tool-result", timestamp: `2025-01-03T00:00:${String(i + 1).padStart(2, "0")}.000Z`, text: "x".repeat(1_000) })),
-		{ ref: "followup-instruction", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:01:00.000Z", text: `<project_instructions path="${intervention.files[0].path}">\n${appliedInstruction}\n</project_instructions>` },
+		{ ref: "followup-instruction", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:01:00.000Z", text: `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${intervention.files[0].path}">\n${appliedInstruction}\n</project_instructions>\n</project_context>` },
 		{ ref: "followup-outcome", kind: "assistant", timestamp: "2025-01-03T00:02:00.000Z", text: longOutcomeText },
 	];
 	const judged = await evaluateFollowup({ intervention, sourceResult: { snapshot: followupSnapshot, events: followupEvents }, exposureProof: { sourceId: followupSnapshot.sourceId, sourceFingerprint: followupSnapshot.fingerprint, evidenceRefs: ["followup-instruction"] }, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: intervention.interventionId, sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["followup-outcome"], reason: "Observed desired behavior.", limitations: [] }) });
-	assert.ok(!judged.bundle.events.some((event) => event.ref === "followup-instruction"), "budget pressure excludes proof from the judge bundle");
+	assert.ok(!judged.bundle.events.some((event) => event.ref === "followup-instruction"), "budget pressure excludes the rendered prompt from the judge bundle");
+	assert.equal(judged.observation.exposure, "unknown", "rendered project_context is not independent per-file provenance");
 	const judgedOutcome = judged.bundle.events.find((event) => event.ref === "followup-outcome");
 	assert.ok(judgedOutcome.text.length < longOutcomeText.length && judgedOutcome.truncated, "judge receives the bounded cited event");
 	assert.deepEqual(judged.persistedEvents.map((event) => event.ref), followupEvents.filter((event) => new Set([...judged.bundle.events, ...judged.exposureEvents].map((item) => item.ref)).has(event.ref)).map((event) => event.ref), "proof excerpts retain source order");
@@ -157,8 +158,38 @@ try {
 	const reloadedOutcome = JSON.parse(storedSources[judged.source.sourceId].excerpts.find((item) => item.ref === "followup-outcome").text);
 	assert.equal(reloadedOutcome.text, judgedOutcome.text, "save/read retain the exact bounded judge excerpt");
 	assert.notEqual(reloadedOutcome.text, longOutcomeText, "save/read never restore the full source event");
-	assert.equal(summarizeFollowups(intervention, persisted, { sources: storedSources }).counts.qualifying, 1, "saved observation reaches deterministic summary only once");
-	assert.deepEqual(await saveFollowupObservation(cwd, intervention.interventionId, judged.observation, { source: judged.source, bundle: judged.bundle, exposureEvents: judged.exposureEvents, persistedEvents: judged.persistedEvents, agentDirectory }), persisted, "repeated review is immutable and idempotent");
+	assert.equal(summarizeFollowups(intervention, persisted, { sources: storedSources }).counts.qualifying, 0, "an observation without independently recorded per-file provenance cannot qualify");
+	const legacyFollowupReportPath = reportPathFor(cwd, candidateReport.runId, agentDirectory);
+	const legacyFollowupReport = readRunReport(cwd, candidateReport.runId, { agentDirectory }).report;
+	const legacySource = legacyFollowupReport.sources.find((item) => item.sourceId === judged.source.sourceId);
+	const renderedInstruction = followupEvents.find((event) => event.ref === "followup-instruction");
+	legacySource.availableRefs = legacySource.availableRefs.filter((item) => item.ref !== renderedInstruction.ref);
+	if (!legacySource.excerpts.some((item) => item.ref === renderedInstruction.ref)) legacySource.excerpts.push({ ref: renderedInstruction.ref, text: JSON.stringify(renderedInstruction) });
+	Object.assign(legacyFollowupReport.followups[0], { exposure: "verified", result: "recurrence", exposureRefs: [renderedInstruction.ref] });
+	const legacyFollowupBytes = JSON.stringify(legacyFollowupReport);
+	writeFileSync(legacyFollowupReportPath, legacyFollowupBytes);
+	const loadedPreviousVerifier = readRunReport(cwd, candidateReport.runId, { agentDirectory });
+	assert.equal(loadedPreviousVerifier.warning, undefined, "reports written by the previous verifier remain readable");
+	assert.deepEqual(loadedPreviousVerifier.report.evaluations, legacyFollowupReport.evaluations, "baseline scores remain readable");
+	assert.deepEqual(loadedPreviousVerifier.report.outcomes, legacyFollowupReport.outcomes, "the intervention link remains readable");
+	assert.equal(JSON.parse(readFileSync(interventionPath, "utf8")).status, "applied", "the linked intervention remains accessible");
+	assert.deepEqual([loadedPreviousVerifier.report.followups[0].exposure, loadedPreviousVerifier.report.followups[0].result, loadedPreviousVerifier.report.followups[0].exposureRefs], ["unknown", "unknown", []], "legacy rendered-text exposure claims are downgraded on read");
+	const legacySources = Object.fromEntries(loadedPreviousVerifier.report.sources.map((item) => [item.sourceId, item]));
+	const legacySummary = summarizeFollowups(intervention, loadedPreviousVerifier.report.followups, { sources: legacySources, safetyRelevant: true });
+	assert.equal(legacySummary.counts.qualifying, 0);
+	assert.equal(legacySummary.safetyRecurrence, false, "legacy recurrence claims cannot trigger safety warnings");
+	for (const [label, mutate] of [
+		["field type", (item) => { item.exposureRefs = "followup-instruction"; }],
+		["citation", (item) => { item.exposureRefs = ["missing-legacy-proof-ref"]; }],
+	]) {
+		const malformed = structuredClone(legacyFollowupReport);
+		mutate(malformed.followups[0]);
+		writeFileSync(legacyFollowupReportPath, JSON.stringify(malformed));
+		assert.match(readRunReport(cwd, candidateReport.runId, { agentDirectory }).warning, /Invalid legacy follow-up/, `malformed legacy ${label} is rejected before downgrade`);
+	}
+	writeFileSync(legacyFollowupReportPath, legacyFollowupBytes);
+	assert.equal(readFileSync(legacyFollowupReportPath, "utf8"), legacyFollowupBytes, "read-time downgrade does not rewrite the old report");
+	assert.deepEqual(await saveFollowupObservation(cwd, intervention.interventionId, judged.observation, { source: judged.source, bundle: judged.bundle, exposureEvents: judged.exposureEvents, persistedEvents: judged.persistedEvents, agentDirectory }), loadedPreviousVerifier.report.followups, "repeated review preserves the deterministic legacy downgrade without rewriting the report");
 	const reportWithFollowup = readRunReport(cwd, candidateReport.runId, { agentDirectory }).report;
 	const followupReportPath = reportPathFor(cwd, candidateReport.runId, agentDirectory);
 	const originalFollowupBytes = readFileSync(followupReportPath);

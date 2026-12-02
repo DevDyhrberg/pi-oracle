@@ -46,6 +46,12 @@ Scoring, finding synthesis, drafting, and follow-up use tool-free requests to Pi
 
 Reports are saved as `retro/<project-key>/runs/<run-id>/report.json` and change records as `retro/<project-key>/interventions/<intervention-id>.json`, under `~/.pi/agent` or `PI_CODING_AGENT_DIR` if configured. There is no database. Oracle doesn't upload these files automatically, but reports can contain excerpts and guidance, so inspect them before sharing. Only sessions still available in Pi's local files can be picked.
 
+## Cutting a release
+
+On GitHub, open **Actions → Release → Run workflow** and leave the branch set to `main`. Choose `current` for the first release (`v0.1.0`), then choose `patch`, `minor`, or `major` for subsequent releases. The workflow runs CI checks before pushing the version bump (if any) and tag, then publishes a GitHub Release with generated notes. It does not publish to npm.
+
+You can also push a `vX.Y.Z` tag yourself; it must match `package.json` at the tagged commit. If the tag was pushed but publishing failed, retry from that tag without bumping the version again: `gh workflow run release.yml --ref vX.Y.Z`.
+
 ## Development and verification
 
 ```sh

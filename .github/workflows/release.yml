@@ -1,0 +1,79 @@
+name: Release
+
+'on':
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version to release (use current for the first release)
+        type: choice
+        options: [current, patch, minor, major]
+        default: current
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Prepare release version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            case "$BUMP" in
+              current) ;;
+              patch|minor|major)
+                npm version "$BUMP" --no-git-tag-version --ignore-scripts
+                git add package.json package-lock.json
+                ;;
+              *) echo "Invalid version bump: $BUMP" >&2; exit 1 ;;
+            esac
+          fi
+
+          tag="v$(node -p 'require("./package.json").version')"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable version, got $tag" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version $tag" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/main && "$BUMP" != current ]]; then
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -m "Release $tag"
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run check
+      - run: node scripts/check-retro-pipeline.mjs
+      - name: Tag and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            gh auth setup-git --hostname github.com
+            remote_main=$(git ls-remote --exit-code origin refs/heads/main)
+            if [[ "${remote_main%%$'\t'*}" != "$GITHUB_SHA" ]]; then
+              echo 'main moved since this run started; start a new release run.' >&2
+              exit 1
+            fi
+            git push --atomic origin HEAD:refs/heads/main "HEAD:refs/tags/$RELEASE_TAG"
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes

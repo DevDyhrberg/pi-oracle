@@ -62,13 +62,13 @@ jobs:
       - run: npm run typecheck
       - run: npm run check
       - run: node scripts/check-retro-pipeline.mjs
-      - name: Tag and publish GitHub Release
+      - name: Publish GitHub Release and advance stable
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          gh auth setup-git --hostname github.com
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            gh auth setup-git --hostname github.com
             remote_main=$(git ls-remote --exit-code origin refs/heads/main)
             if [[ "${remote_main%%$'\t'*}" != "$GITHUB_SHA" ]]; then
               echo 'main moved since this run started; start a new release run.' >&2
@@ -76,4 +76,8 @@ jobs:
             fi
             git push --atomic origin HEAD:refs/heads/main "HEAD:refs/tags/$RELEASE_TAG"
           fi
-          gh release create "$RELEASE_TAG" --verify-tag --generate-notes
+          # A rerun may only need to advance stable after publication succeeded.
+          if [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" != false ]]; then
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes
+          fi
+          git push origin HEAD:refs/heads/stable

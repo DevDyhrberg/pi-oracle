@@ -7,8 +7,10 @@
 ## Install and load
 
 ```sh
-pi install git:github.com/DevDyhrberg/pi-oracle
+pi install git:github.com/DevDyhrberg/pi-oracle@stable
 ```
+
+Run `pi update --extensions` to pick up published releases. If you already installed Oracle from `main`, remove that source with `pi remove git:github.com/DevDyhrberg/pi-oracle` before installing `@stable`. To follow `main` instead, omit `@stable`.
 
 For a local checkout, run `pi install .` from its root. Review the source before installing: extensions run inside Pi with the host's permissions. Start Pi in the project you want to review, or run `/reload` if it's already open. Use `pi list` to see configured packages.
 
@@ -48,9 +50,9 @@ Reports are saved as `retro/<project-key>/runs/<run-id>/report.json` and change 
 
 ## Cutting a release
 
-On GitHub, open **Actions → Release → Run workflow** and leave the branch set to `main`. Choose `current` for the first release (`v0.1.0`), then choose `patch`, `minor`, or `major` for subsequent releases. The workflow runs CI checks before pushing the version bump (if any) and tag, then publishes a GitHub Release with generated notes. It does not publish to npm.
+On GitHub, open **Actions → Release → Run workflow** and leave the branch set to `main`. Choose `patch`, `minor`, or `major` to bump the version, or `current` if the version was already bumped but not released. The workflow runs CI checks before pushing the version bump (if any) and tag, publishes a GitHub Release with generated notes, and then advances `stable` to the released commit. It does not publish to npm.
 
-You can also push a `vX.Y.Z` tag yourself; it must match `package.json` at the tagged commit. If the tag was pushed but publishing failed, retry from that tag without bumping the version again: `gh workflow run release.yml --ref vX.Y.Z`.
+You can also push a `vX.Y.Z` tag yourself; it must match `package.json` at the tagged commit. The workflow never force-pushes `stable`, so a release from older or divergent history cannot move it backward or sideways. If the tag was pushed but publication or the `stable` update failed, retry from that tag without bumping the version again: `gh workflow run release.yml --ref vX.Y.Z`.
 
 ## Development and verification
 

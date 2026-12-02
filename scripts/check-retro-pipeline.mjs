@@ -39,7 +39,7 @@ function fileBytes(root) {
 	return result;
 }
 function fixture(path, suffix, large = false) {
-	const entries = [{ type: "session", version: 3, id: "session-fixture", timestamp: "2025-01-01T00:00:00.000Z", cwd: temp }];
+	const entries = [{ type: "session", version: 3, id: `session-${suffix}`, timestamp: "2025-01-01T00:00:00.000Z", cwd: temp }];
 	let parentId = null;
 	for (let i = 0; i < (large ? 36 : 3); i++) {
 		const entry = record(`${suffix}-${i}`, parentId, i % 2 ? "assistant" : "user", i === 0 ? `${suffix} request` : `${suffix} evidence ${"x".repeat(large ? 900 : 30)}`);
@@ -75,8 +75,9 @@ async function scenario(name, opts = {}) {
 	const selected = opts.relative ? "alias.jsonl" : opts.alias ? alias : primary;
 	const secondPath = join(cwd, "second.jsonl");
 	const verifyPath = join(cwd, "later-session.jsonl");
-	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial || opts.pick || opts.mixedFailures ? [secondPath] : []), ...(opts.verify ? [verifyPath] : []), ...(opts.mixedFailures ? [join(cwd, "missing.jsonl"), join(cwd, "invalid.jsonl")] : [])];
-	if (opts.partial || opts.pick || opts.mixedFailures) fixture(secondPath, "second", false);
+	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial || opts.pick || opts.mixedFailures || opts.threeSessions ? [secondPath] : []), ...(opts.threeSessions ? [join(cwd, "third.jsonl")] : []), ...(opts.verify ? [verifyPath] : []), ...(opts.mixedFailures ? [join(cwd, "missing.jsonl"), join(cwd, "invalid.jsonl")] : [])];
+	if (opts.partial || opts.pick || opts.mixedFailures || opts.threeSessions) fixture(secondPath, "second", false);
+	if (opts.threeSessions) fixture(join(cwd, "third.jsonl"), "third", false);
 	if (opts.mixedFailures) writeFileSync(join(cwd, "invalid.jsonl"), "{not valid json}\n{also invalid}\n");
 	let listCalls = 0;
 	SessionManager.list = async () => { listCalls++; if (opts.metadataFailure) throw new Error("metadata unavailable"); return listed.map((path, i) => ({ path, id: `session-${i}`, cwd, name: opts.metadataNameMissing ? undefined : `Fixture ${i}`.repeat(100), firstMessage: `fixture ${i}`.repeat(100), messageCount: 5, modified: opts.verify && path === verifyPath ? new Date(Date.now() + 60_000) : new Date(2025, 0, 1) })); };
@@ -369,7 +370,7 @@ async function scenario(name, opts = {}) {
 	const originalSetTimeout = globalThis.setTimeout;
 	if (opts.timeout) globalThis.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, ms === 120_000 ? 1 : ms, ...args);
 	try {
-		commandPromise = command.handler(opts.verifyCommand ? "verify" : opts.partial || opts.deduplicate || opts.pick || opts.mixedFailures ? "" : selected, ctx);
+		commandPromise = command.handler(opts.verifyCommand ? "verify" : opts.partial || opts.deduplicate || opts.pick || opts.mixedFailures || opts.threeSessions ? "" : selected, ctx);
 		if (opts.replaceDuringRequest || opts.forkDuringRequest || opts.shutdownDuringRequest || opts.shutdownSynthesis) {
 			const expectedCalls = opts.shutdownSynthesis ? 2 : 1;
 			for (let i = 0; i < 100 && calls.length < expectedCalls; i++) await new Promise((resolve) => originalSetTimeout(resolve, 2));
@@ -387,7 +388,7 @@ async function scenario(name, opts = {}) {
 		await commandPromise;
 		if (opts.retryAfterFailure) {
 			authAvailable = true;
-			await command.handler(opts.partial || opts.deduplicate ? "" : selected, ctx);
+			await command.handler(opts.partial || opts.deduplicate || opts.threeSessions ? "" : selected, ctx);
 		}
 		if (!opts.mutateSource && !opts.changeAfterPreview && !opts.approveProposal && !opts.checkWriteResult && !opts.editDuringDraft && !opts.gitOnlyEdit) assert.deepEqual(fileBytes(cwd), projectBefore, "Retro inspection and review leave all project artifact bytes unchanged");
 		const agentAfter = fileBytes(scenarioAgentDir);
@@ -532,6 +533,33 @@ try {
 	assert.equal(aliasJudgeAgain.calls.length, 1, "historical model alias cannot establish current effective judge");
 
 	// Failed-dimension observations synthesize provenance-backed findings and retain plan-only semantics.
+	const threeSessionSkill = await scenario("three-session-grouped-skill", { threeSessions: true, failed: true, action: "Skill", selectExistingSkill: true, draft: true, approveProposal: true });
+	const threeSessionReport = reports.listRunReports(threeSessionSkill.cwd, { agentDirectory: threeSessionSkill.agentDirectory }).reports[0];
+	assert.equal(threeSessionReport.sources.length, 3, "three independent source sessions are scored");
+	assert.equal(threeSessionReport.evaluations.length, 3, "each source receives its own score");
+	assert.equal(threeSessionReport.candidates.length, 1, "one grouped candidate is synthesized");
+	assert.equal(new Set(threeSessionReport.sources.map((item) => item.sessionId)).size, 3, "three-session fixture uses distinct session IDs");
+	assert.equal(new Set(threeSessionReport.candidates[0].observationRefs.map((item) => item.sourceId)).size, 3, "grouped candidate cites all three independent sessions");
+	assert.equal(threeSessionReport.candidates[0].recurrence.distinctFamilies, 3, "grouped candidate counts three distinct source families");
+	assert.equal(threeSessionReport.proposals[0].kind, "skill");
+	assert.ok(threeSessionReport.guidance.some((item) => item.target && item.path.endsWith("existing-guide/SKILL.md")), "existing skill is inspected before draft");
+	const threeSkillPath = join(threeSessionSkill.cwd, ".pi", "skills", "existing-guide", "SKILL.md");
+	const threeSkillBefore = threeSessionReport.guidance.find((item) => item.target && item.path === threeSkillPath);
+	assert.equal(createHash("sha256").update(threeSkillBefore.content, "utf8").digest("hex"), threeSkillBefore.hash);
+	assert.equal(threeSessionReport.proposals[0].beforeHash, threeSkillBefore.hash);
+	assert.equal(readFileSync(threeSkillPath, "utf8"), threeSessionReport.proposals[0].afterContent, "approved existing-skill change writes exactly the previewed bytes");
+	assert.equal(threeSessionReport.previewDecisions[0].decision, "approved");
+	assert.equal(threeSessionReport.applyResults[0].status, "applied");
+	assert.equal(threeSessionReport.applyResults[0].afterHash, createHash("sha256").update(threeSessionReport.proposals[0].afterContent, "utf8").digest("hex"));
+	const threeIntervention = JSON.parse(readFileSync(join(threeSessionSkill.agentDirectory, "retro", threeSessionReport.projectKey, "interventions", `${threeSessionReport.outcomes[0].interventionId}.json`), "utf8"));
+	assert.equal(threeIntervention.status, "applied");
+	assert.deepEqual(threeIntervention.files, [{ path: threeSkillPath, beforeHash: threeSkillBefore.hash, afterHash: createHash("sha256").update(threeSessionReport.proposals[0].afterContent, "utf8").digest("hex") }], "persisted intervention records exact target path and before/after hashes");
+	const threeSessionDecline = await scenario("three-session-skill-decline", { threeSessions: true, failed: true, action: "Skill", selectExistingSkill: true, draft: true, visitPreview: true });
+	const declinedSkillPath = join(threeSessionDecline.cwd, ".pi", "skills", "existing-guide", "SKILL.md");
+	const declinedSkillReport = reports.listRunReports(threeSessionDecline.cwd, { agentDirectory: threeSessionDecline.agentDirectory }).reports[0];
+	const declinedSkill = declinedSkillReport.guidance.find((item) => item.target && item.path === declinedSkillPath);
+	assert.equal(readFileSync(declinedSkillPath, "utf8"), declinedSkill.content, "declining leaves existing skill bytes unchanged");
+	assert.equal(reports.listRunReports(threeSessionDecline.cwd, { agentDirectory: threeSessionDecline.agentDirectory }).reports[0].previewDecisions[0].decision, "declined");
 	const scoreOnly = await scenario("score-only", { failed: true, action: "tool-plan" });
 	assert.equal(scoreOnly.calls.length, 2, "one evaluation request and one synthesis request for the selected source");
 	assert.ok(scoreOnly.messages[0].content.includes("Scored report") && scoreOnly.messages[0].content.includes("poor"));

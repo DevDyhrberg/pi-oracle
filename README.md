@@ -38,7 +38,7 @@ A declined preview leaves the target unchanged. Oracle rechecks the target befor
 
 Run `/retro verify`, choose a recorded change and later project sessions, then read the observations and cited excerpts in the original report. This never runs automatically. To review a file literally named `verify`, use `/retro ./verify`.
 
-**Historical exposure is unverified.** Pi 1.7.0 stores rendered prompt text, not independent evidence that a specific file version was loaded. The current Oracle verifier therefore reports exposure as unknown, even if the change appears in the prompt text. A qualifying outcome requires both an opportunity to observe the behavior and verified exposure. An applied edit or a missing recurrence does not establish effectiveness.
+**Historical exposure is unverified.** Pi 1.7.0 stores rendered prompt text, not independent evidence that a specific file version was loaded. Oracle therefore reports exposure as unknown, even if the change appears in the prompt text. Supporting verified exposure requires Pi session records that identify the exact file version loaded and when, plus an Oracle verifier that checks it matches the applied change and was loaded before the cited behavior. A qualifying outcome requires both an opportunity to observe the behavior and verified exposure. An applied edit or a missing recurrence does not establish effectiveness.
 
 ## Data and privacy
 
@@ -55,4 +55,4 @@ npm run check
 node scripts/check-retro-pipeline.mjs
 ```
 
-Automated checks use synthetic sessions and mocked models. They verify the workflow and direct extension loading through Pi's `loadExtensions`, not model accuracy, historical exposure, or full installed-Pi startup. See the [Task 15 receipt](docs/retro-improvements/README.md#task-15-completion-receipt) for manual package discovery, TUI, and reload checks, and the [improvement plan](docs/retro-improvements/README.md) for implementation and verification details.
+Automated checks use synthetic sessions and mocked models. They cover the workflow and direct extension loading through Pi's `loadExtensions`, not full installed-Pi startup. A separate manual walkthrough in a disposable Pi 1.7.0 profile checked package discovery, startup and `/reload`, preview and apply, and follow-up with unknown exposure. Neither check establishes live-model accuracy or historical exposure.

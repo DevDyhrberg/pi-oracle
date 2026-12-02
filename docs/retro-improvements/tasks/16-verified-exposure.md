@@ -1,8 +1,0 @@
-# 16 — Verify historical exposure and close Gate C
-
-**Status: Blocked.** No supported Pi host/session format with independent per-file context-load provenance was identified in the [host-format review](../README.md#gate-c-host-format-review). This does not block the Gates A/B release verified in [Task 15](15-release-verification.md).
-
-1. Identify a supported host/session format and capture a real installed-host fixture showing which file version was loaded and when. If none is available, record the host/version checked and stop. Rendered prompt text, current files, partial file tracking, and model claims are not provenance.
-2. Implement Oracle verification against the [follow-up contract](../contracts.md). Bind the provenance to the source ID and fingerprint and the applied file/version; require the load to precede every cited behavior event. Missing, mismatched, ambiguous, or late proof remains `unknown`, including for Pi 1.7.0. Persist enough evidence to revalidate on report read.
-3. Add deterministic tests for valid proof and each rejection path. Exercise the integrated review-to-apply and follow-up loop with independent sessions; verify that applicable, exposed observations yield promising, recurring, or mixed summaries as appropriate. Keep synthetic outcomes separate from installed-host evidence.
-4. On the supported installed host, capture a real load event and verify that `/retro verify` counts the applicable, exposed behavior. Check an unsupported or unproven session still reports `unknown`. Record the host/version and evidence before reconsidering Gate C. Observed behavior is not proof of causal improvement; do not deploy without separate authorization.

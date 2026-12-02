@@ -12,9 +12,34 @@ export function formatInterventionSummary(intervention) {
 	return `Intervention ${status}; verification ${intervention.verification.status}.`;
 }
 
+/** @param {Pick<import("./retro-store.mjs").RunReportV3, "status"|"evaluations"|"scoringErrors"|"sources">} report @param {string[]} findingTitles @param {number} reused @param {boolean} findingsUnavailable */
+export function formatScoreSummary(report, findingTitles, reused, findingsUnavailable) {
+	const scored = report.evaluations.length;
+	const failures = report.scoringErrors.length;
+	const outcome = report.status === "cancelled" ? "Review cancelled."
+		: !scored ? "No sessions could be scored."
+		: findingsUnavailable ? "Couldn’t generate findings. Scores are still available."
+		: findingTitles.length ? `${findingTitles.length} proposed ${findingTitles.length === 1 ? "change" : "changes"} to review.`
+		: failures ? "No changes proposed from the sessions that could be scored."
+		: report.status === "partial" ? "No changes proposed. The review was incomplete." : "No changes proposed.";
+	const humanize = (/** @type {string} */ text) => text.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
+	const rows = report.evaluations.map((evaluation, index) => {
+		const name = report.sources.find((source) => source.sourceId === evaluation.sourceId)?.name;
+		const title = name ? `Session ${index + 1} — ${name}` : `Session ${index + 1}`;
+		const scores = evaluation.dimensions.map(({ id, label, reason }) => {
+			const rating = `${humanize(id)}: ${humanize(label)}`;
+			const brief = reason.replace(/\s+/g, " ").trim();
+			return scored === 1 ? `• ${rating} — ${brief.length > 200 ? `${brief.slice(0, 199).trimEnd()}…` : brief}` : rating;
+		});
+		return scored === 1 ? `${title}\n${scores.join("\n")}` : `${title}\n  ${scores.join(" · ")}`;
+	});
+	const counts = `${scored} scored${reused ? ` (${reused} reused)` : ""}${failures ? ` · ${failures} failed` : ""}`;
+	return [`Retro · ${counts}\n${outcome}`, findingTitles.map((title) => `• ${title}`).join("\n"), rows.join("\n\n")].filter(Boolean).join("\n\n");
+}
+
 /** @param {{status?:string,evaluations: any[], scoringErrors: any[], sources: any[],warnings?:any[]}} report @param {any[]} bundles */
 export function formatScoreReport(report, bundles = /** @type {any[]} */ ([])) {
-	const rows = report.evaluations.map((evaluation) => {
+	const rows = report.evaluations.map((evaluation, index) => {
 		const source = report.sources.find((item) => item.sourceId === evaluation.sourceId);
 		const omitted = bundles.find((bundle) => bundle.sourceId === evaluation.sourceId);
 		const accounting = source?.omissionAccounting;
@@ -24,12 +49,12 @@ export function formatScoreReport(report, bundles = /** @type {any[]} */ ([])) {
 			catch { return ref; }
 		};
 		const lines = evaluation.dimensions.map(/** @param {any} dimension */ (dimension) => `- ${dimension.id}: ${dimension.label}${dimension.score === null ? "" : ` (${dimension.score})`} — ${dimension.reason} [${dimension.evidenceRefs.map(locator).join(", ") || "no citation"}]`);
-		return `${source?.name ? `${source.name} — ` : ""}${source?.path ?? evaluation.sourceId} — ${source?.sessionId ?? "unknown session"}\n${lines.join("\n")}\nEvidence: ${source?.excerpts?.length ?? 0} excerpts; ${accounting?.omittedEventCount ?? omitted?.omittedEventCount ?? 0} events / ${accounting?.omittedCharCount ?? omitted?.omittedCharCount ?? 0} chars omitted\nLimitations: ${evaluation.limitations.join("; ") || "none reported"}${source?.warnings?.length ? `\nCapture/evidence warnings: ${source.warnings.join("; ")}` : ""}`;
+		return `Session ${index + 1}${source?.name ? ` — ${source.name}` : ""}\nSource: ${source?.path ?? evaluation.sourceId}\nSession ID: ${source?.sessionId ?? "unknown session"}\n\n${lines.join("\n")}\n\nEvidence: ${source?.excerpts?.length ?? 0} excerpts; ${accounting?.omittedEventCount ?? omitted?.omittedEventCount ?? 0} events / ${accounting?.omittedCharCount ?? omitted?.omittedCharCount ?? 0} chars omitted\nLimitations: ${evaluation.limitations.join("; ") || "none reported"}${source?.warnings?.length ? `\nCapture/evidence warnings: ${source.warnings.join("; ")}` : ""}`;
 	}).join("\n\n");
 	const rubricFailures = report.evaluations.reduce((count, evaluation) => count + evaluation.dimensions.filter(/** @param {any} dimension */ (dimension) => dimension.score !== null && dimension.score < 0.5).length, 0);
 	const scoredIds = new Set(report.evaluations.map((evaluation) => evaluation.sourceId));
 	const unscored = report.sources.filter((source) => !scoredIds.has(source.sourceId)).map((source) => `- ${source.path ?? source.sourceId}: not scored`);
-	return `Score-only report (${report.status ?? "unknown"}) — ${report.evaluations.length} scored, ${report.scoringErrors.length} session errors, ${rubricFailures} rubric failures\n\n${rows || "No sessions scored."}\n\n${[...unscored, ...(report.warnings ?? []).map((warning) => `- Warning: ${warning}`), ...report.scoringErrors.map((item) => `- Scoring error ${item.sourceId} (${item.code}): ${item.message}`)].join("\n")}`;
+	return `Scored report (${report.status ?? "unknown"}) — ${report.evaluations.length} scored, ${report.scoringErrors.length} session errors, ${rubricFailures} rubric failures\n\n${rows || "No sessions scored."}\n\n${[...unscored, ...(report.warnings ?? []).map((warning) => `- Warning: ${warning}`), ...report.scoringErrors.map((item) => `- Scoring error ${item.sourceId} (${item.code}): ${item.message}`)].join("\n")}`;
 }
 
 const CHECK_ACTION_OPTIONS = ["Check", "Skip"];

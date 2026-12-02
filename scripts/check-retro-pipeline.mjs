@@ -202,10 +202,15 @@ async function scenario(name, opts = {}) {
 			select: (title, choices, uiOptions) => {
 				if (title === "Retro scoring in progress") opts.progressSignal = uiOptions.signal;
 				if (title.startsWith("Current project's private interventions")) return Promise.resolve(choices.find((choice) => choice.startsWith("applied")) ?? choices[0]);
-				if (title === "Select later project sessions to verify") return Promise.resolve(choices[0]);
+				if (title.startsWith("Select later project sessions to verify")) {
+					opts.verifyPickerTitle = title;
+					return Promise.resolve(choices[0]);
+				}
 				if (title === "Retro follow-up in progress") { opts.verifyProgressSignal = uiOptions.signal; if (opts.cancelVerify) return Promise.resolve("Cancel follow-up"); return new Promise((resolve) => uiOptions.signal.addEventListener("abort", () => resolve(undefined), { once: true })); }
-				if (title === "What should /retro review?") {
+				if (title.startsWith("What should /retro review?")) {
 					selectorCalls++;
+					opts.reviewPickerTitle = title;
+					if (opts.cancelPrivacy) return Promise.resolve(undefined);
 					opts.pruneReminderAtPicker = notices.find(({ text }) => text.includes("/retro prune"))?.text;
 					return Promise.resolve(opts.pick ? choices[1] : choices[0]);
 				}
@@ -248,6 +253,10 @@ async function scenario(name, opts = {}) {
 				});
 			},
 			confirm: async (title, message) => {
+				if (title === "Review this session?") {
+					opts.privacyPrompt = message;
+					return !opts.cancelPrivacy;
+				}
 				if (title === "Prune old Oracle reports?") {
 					opts.prunePreview = message;
 					return opts.approvePrune === true;
@@ -422,6 +431,14 @@ try {
 	assert.equal(rpcUnsupported.calls.length, 0, "RPC is rejected before judge calls");
 	assert.equal(rpcUnsupported.selectorCalls, 0, "RPC is rejected before opening selectors");
 	assert.ok(rpcUnsupported.notices.some((item) => item.text.includes("unsupported in rpc mode") && item.text.includes("no session data was sent")));
+	const privacyNotice = /send selected session excerpts to test-provider \(test-model\)\.[\s\S]*source code/;
+	const cancelledPicker = await scenario("privacy-picker-cancelled", { pick: true, cancelPrivacy: true });
+	assert.match(cancelledPicker.opts.reviewPickerTitle, privacyNotice);
+	assert.equal(cancelledPicker.calls.length, 0, "cancelling the review picker sends nothing");
+	const declinedPath = await scenario("privacy-path-declined", { cancelPrivacy: true });
+	assert.match(declinedPath.opts.privacyPrompt, privacyNotice);
+	assert.equal(declinedPath.calls.length, 0, "declining a direct-path review sends nothing");
+
 	const live = await scenario("live-alias", { alias: true, relative: true });
 	assert.equal(live.calls.length, 1);
 	assert.ok(live.calls[0].context.messages[0].content.includes("LIVE-ONLY"));
@@ -696,6 +713,7 @@ try {
 	SessionManager.list = async () => [verifyFlow.verifyPath, mismatchPath, wrongPath, quotedWrapperPath, ambiguousPath].map((path, index) => ({ path, id: `verify-${index}`, cwd: verifyFlow.cwd, name: `Later ${index}`, firstMessage: "later session", messageCount: 3, modified: new Date(appliedMs + 10_000 + index) }));
 	process.env.PI_CODING_AGENT_DIR = verifyFlow.agentDirectory;
 	await verifyFlow.command.handler("verify", verifyFlow.ctx);
+	assert.match(verifyFlow.opts.verifyPickerTitle, privacyNotice);
 	let verifiedRun = reports.readRunReport(verifyFlow.cwd, verifyReport.runId, { agentDirectory: verifyFlow.agentDirectory }).report;
 	assert.deepEqual(verifiedRun.followups.map((item) => [item.exposure, item.result]).sort(), Array.from({ length: 5 }, () => ["unknown", "unknown"]));
 	assert.equal(verifiedRun.usage.requests.filter((item) => item.sourceId !== verifyReport.sources[0].sourceId).length, 5, "requested/reported model identity is persisted for every later judgment");

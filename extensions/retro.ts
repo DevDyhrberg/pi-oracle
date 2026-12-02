@@ -46,6 +46,11 @@ const SCOPE_REPO = "Repo";
 const SCOPE_GLOBAL = "Global (may overwrite existing global files)";
 
 
+function retroPrivacyNotice(model: ExtensionCommandContext["model"]): string {
+	const provider = model ? `${model.provider} (${model.id})` : "Pi’s active model provider";
+	return `Privacy: Oracle can send selected session excerpts to ${provider}.\nExcerpts may include private prompts, source code, and tool output.\nOnly review sessions you’re allowed to share with that provider.`;
+}
+
 function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 }
@@ -686,7 +691,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const later = sortSessionsByActivity(await SessionManager.list(ctx.cwd)).filter((session) => session.modified.getTime() >= Date.parse(selected.intervention.appliedAt));
 			if (!later.length) { exclusions.push("No later sessions found in the current canonical project."); publishReport(); ctx.ui.notify("No later sessions; persisted follow-up remains unverified.", "warning"); return; }
-			const mode = await ctx.ui.select("Select later project sessions to verify", [MODE_LATEST, MODE_PICK]);
+			const mode = await ctx.ui.select(`Select later project sessions to verify\n\n${retroPrivacyNotice(ctx.model)}`, [MODE_LATEST, MODE_PICK]);
 			if (!mode) { exclusions.push("Session selection cancelled."); publishReport(); return; }
 			let chosenSessions: SessionInfo[];
 			if (mode === MODE_LATEST) chosenSessions = later.slice(0, LATEST_COUNT);
@@ -813,9 +818,10 @@ export default function (pi: ExtensionAPI) {
 			let listedSessions: SessionInfo[] | undefined;
 
 			if (argPath) {
+				if (!await ctx.ui.confirm("Review this session?", retroPrivacyNotice(ctx.model))) return;
 				sessionPaths = [argPath];
 			} else {
-				const mode = await ctx.ui.select("What should /retro review?", [MODE_LATEST, MODE_PICK]);
+				const mode = await ctx.ui.select(`What should /retro review?\n\n${retroPrivacyNotice(ctx.model)}`, [MODE_LATEST, MODE_PICK]);
 				if (mode === undefined) {
 					return;
 				}

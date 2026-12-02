@@ -2,6 +2,7 @@
 	"name": "oracle-pi",
 	"version": "0.1.0",
 	"private": true,
+	"license": "MIT",
 	"description": "Oracle — evidence-backed session retrospectives for Pi",
 	"keywords": [
 		"pi-package"

@@ -29,17 +29,24 @@ Add a manual follow-up entry point that uses task 13's engine and explains its e
 
 ## Acceptance criteria / scenarios
 
-- [ ] `/retro`, explicit session files, picker/latest modes and `/retro verify` route unambiguously.
-- [ ] Intervention selection clearly distinguishes applied, plan-only, partial, failed and unchanged records.
-- [ ] Empty history, no later sessions, no opportunities, unknown exposure and missing sources produce truthful unverified reports.
-- [ ] Promising/recurring/mixed summaries show denominators, exclusions and citations; repeated reviews do not inflate counts.
-- [ ] Before/after score summaries separate incompatible versions/judges and never assert causation.
-- [ ] Cancellation/provider/storage failure releases all state; no artifact changes or autonomous rollback occurs.
-- [ ] Non-UI modes fail before data transmission; supported dialog modes honor cancellation as verified in 07.
+- [x] `/retro`, explicit session files, picker/latest modes and `/retro verify` route unambiguously.
+- [x] Intervention selection clearly distinguishes applied, plan-only, partial, failed and unchanged records.
+- [x] Empty history, no later sessions, no opportunities, unknown exposure and missing sources produce truthful unverified reports.
+- [x] Promising/recurring/mixed summaries show denominators, exclusions and citations; repeated reviews do not inflate counts.
+- [x] Before/after score summaries separate incompatible versions/judges and never assert causation.
+- [x] Cancellation/provider/storage failure releases all state; no artifact changes or autonomous rollback occurs.
+- [x] Non-UI modes fail before data transmission; supported dialog modes honor cancellation as verified in 07.
 
 ## Validation
 
 Run follow-up/pipeline/loader/UI tests, `npm run typecheck`, and `npm run check`. Manually inspect one small report and one evidence-heavy report in the TUI; document actual RPC verification or explicit limitations. A mocked trend is not real productivity evidence.
+
+### Review evidence (Task 14 complete)
+
+- Installed Pi 1.7.0, 100×40 pseudo-terminal, isolated synthetic project and private store. `/retro verify` rendered a small report (4 observations, 1 qualifying, `unverified`) and an evidence-heavy report (14 observations, 11 qualifying, `recurring`). Page Up reached the counts and safety warning; Page Down returned to the exclusions and score observations in both. Cited excerpts resolved. Both runs reused persisted observations and made no provider calls; this did not exercise cancellation or live classification in the TUI.
+- Exposure provenance limitation: Installed Pi 1.7.0 persists rendered system-prompt sections, not the `contextFiles` input that produced them. A regression builds two distinct `contextFiles` inputs with Pi's `buildSystemPromptSections()` and confirms their `project_context` outputs are byte-identical. Another input includes an unrelated loaded file quoting the target wrapper and exact bytes. Because there is no independently recorded per-file load provenance in this session format, rendered text alone no longer establishes exposure; these cases are reported unknown. A future Pi/session format with independent per-file provenance can enable verification.
+- Post-fix retest in Pi 1.7.0 at 100×40: the small report (5 observations) and evidence-heavy report (15 observations) both showed `unverified` and 0 qualifying outcomes, with no safety recurrence warning. Citations resolved; Page Up reached the counts and Page Down returned to exclusions and the no-compatible-cohort notice in both. The runs reused synthetic stored observations without provider calls.
+- Store compatibility: a regression loads a report written by the previous verifier and confirms baseline scores and its linked intervention remain readable while its recurrence/exposure claim is downgraded and excluded from counts and safety warnings. Malformed legacy field types and foreign citation refs are rejected before downgrade; read-time compatibility does not rewrite the stored bytes.
 
 ## Stop boundary
 

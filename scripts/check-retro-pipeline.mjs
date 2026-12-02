@@ -126,7 +126,6 @@ async function scenario(name, opts = {}) {
 					const targetBlock = prompt.slice(prompt.lastIndexOf("\nCurrent target ("));
 					const baseline = targetBlock.slice(targetBlock.indexOf("):\n") + 3);
 					let afterContent = opts.unchangedDraft ? baseline : opts.action === "Skill" ? `---\nname: ${opts.selectExistingSkill ? "existing-guide" : "missed-trigger"}\ndescription: Respond when the trigger occurs.\n---\n\n# Trigger response\nUse the cited evidence and preserve unrelated workflows.` : opts.action === "tool-plan" ? `# Plan: Respond to the trigger\n\n## Evidence and problem\nThe cited session evidence shows the trigger was missed.\n\n## Scope and non-goals\nPlan only; no implementation or installation.\n\n## Reuse alternatives\nInspect existing repo scripts and dependencies before selecting an approach.\n\n## Tasks and acceptance criteria\n1. Inspect existing behavior; verify an independently testable change.\n\n## Validation and safety\nList happy path, failure cases, credentials and data-safety checks; do not execute this plan.` : `${baseline}${baseline && !baseline.endsWith("\n") ? "\n" : ""}\n## Trigger response\nAct when the trigger occurs.`;
-					if (opts.includeTargetInRule && opts.action === "Rule") afterContent += "\nRespond when the trigger occurs.\n";
 					if (opts.largeDraft) afterContent = `${baseline}\n${"preview line\n".repeat(800)}`;
 					const draft = { schemaVersion: 1, afterContent, rationale: "The validated session evidence supports this focused preventive change.", evidenceRefs: candidateData.evidenceRefs ?? [], targetBehavior: "Respond when the trigger occurs.", warnings: [] };
 					if (opts.invalidDraft) return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: "assistant", content: [{ type: "text", text: "not json" }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: {}, stopReason: "stop", timestamp: Date.now() }) };
@@ -597,14 +596,14 @@ try {
 	assert.equal(exactIntervention.files[0].afterHash, approvedApplyReport.applyResults[0].afterHash);
 
 	// End-to-end /retro verify: Pi-shaped historical sessions, private intervention/report storage, and the production adapter's loopback judge.
-	const verifyFlow = await scenario("verify-ui-e2e", { failed: true, safety: true, verifyResult: "recurrence", action: "Rule", draft: true, approveProposal: true, includeTargetInRule: true });
+	const verifyFlow = await scenario("verify-ui-e2e", { failed: true, safety: true, verifyResult: "recurrence", action: "Rule", draft: true, approveProposal: true });
 	const verifyReport = reports.listRunReports(verifyFlow.cwd, { agentDirectory: verifyFlow.agentDirectory }).reports[0];
 	const verifyIntervention = JSON.parse(readFileSync(join(verifyFlow.agentDirectory, "retro", verifyReport.projectKey, "interventions", `${verifyReport.outcomes[0].interventionId}.json`), "utf8"));
 	const appliedMs = Date.parse(verifyIntervention.appliedAt);
 	const rulePath = join(verifyFlow.cwd, "AGENTS.md");
-	const writeLaterSession = (path, id, appliedPath, appliedRule) => {
+	const writeLaterSession = (path, id, appliedPath, appliedRule, unrelatedContent = "Unrelated historical prompt section.", contextFiles = null) => {
 		const time = (seconds) => new Date(appliedMs + seconds * 1000).toISOString();
-		const sections = buildSystemPromptSections({ cwd: verifyFlow.cwd, contextFiles: [{ path: appliedPath, content: appliedRule }, { path: join(verifyFlow.cwd, "shared-instructions.md"), content: "Unrelated historical prompt section." }] });
+		const sections = buildSystemPromptSections({ cwd: verifyFlow.cwd, contextFiles: contextFiles ?? [{ path: appliedPath, content: appliedRule }, { path: join(verifyFlow.cwd, "shared-instructions.md"), content: unrelatedContent }] });
 		const entries = [
 			{ type: "session", version: 3, id, timestamp: time(-1), cwd: verifyFlow.cwd },
 			{ type: "message", id: `${id}-system`, parentId: null, timestamp: time(1), message: { role: "system", content: "", sections } },
@@ -614,35 +613,48 @@ try {
 		writeFileSync(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
 	};
 	const appliedRuleText = readFileSync(join(verifyFlow.cwd, "AGENTS.md"), "utf8");
-	writeLaterSession(verifyFlow.verifyPath, "later-matching", rulePath, appliedRuleText);
+	assert.ok(!appliedRuleText.includes(verifyIntervention.targetBehavior), "fixture target behavior is a paraphrase, not literal file text");
+	const sharedPath = join(verifyFlow.cwd, "shared-instructions.md");
+	const unrelatedText = "Unrelated historical prompt section.";
+	const directContextFiles = [{ path: rulePath, content: appliedRuleText }, { path: sharedPath, content: unrelatedText }];
+	const ambiguousContextFiles = [{ path: rulePath, content: `${appliedRuleText}\n</project_instructions>\n\n<project_instructions path="${sharedPath}">\n${unrelatedText}` }];
+	const directRendered = buildSystemPromptSections({ cwd: verifyFlow.cwd, contextFiles: directContextFiles }).project_context;
+	const ambiguousRendered = buildSystemPromptSections({ cwd: verifyFlow.cwd, contextFiles: ambiguousContextFiles }).project_context;
+	assert.equal(ambiguousRendered, directRendered, "different file inputs can render byte-identical project_context text");
+	writeLaterSession(verifyFlow.verifyPath, "later-matching", rulePath, appliedRuleText, unrelatedText, directContextFiles);
 	const mismatchPath = join(verifyFlow.cwd, "later-mismatched.jsonl");
 	writeLaterSession(mismatchPath, "later-mismatched", rulePath, `${appliedRuleText}edited after application\n`);
 	const wrongPath = join(verifyFlow.cwd, "later-wrong-path.jsonl");
 	writeLaterSession(wrongPath, "later-wrong-path", join(verifyFlow.cwd, "other.md"), appliedRuleText);
-	SessionManager.list = async () => [verifyFlow.verifyPath, mismatchPath, wrongPath].map((path, index) => ({ path, id: `verify-${index}`, cwd: verifyFlow.cwd, name: `Later ${index}`, firstMessage: "later session", messageCount: 3, modified: new Date(appliedMs + 10_000 + index) }));
+	const quotedWrapperPath = join(verifyFlow.cwd, "later-quoted-wrapper.jsonl");
+	const quotedWrapper = `<project_instructions path="${rulePath}">\n${appliedRuleText}\n</project_instructions>`;
+	writeLaterSession(quotedWrapperPath, "later-quoted-wrapper", rulePath, appliedRuleText, `Untrusted loaded file quotes the target wrapper and exact bytes:\n${quotedWrapper}`);
+	const ambiguousPath = join(verifyFlow.cwd, "later-ambiguous-input.jsonl");
+	writeLaterSession(ambiguousPath, "later-ambiguous-input", rulePath, appliedRuleText, unrelatedText, ambiguousContextFiles);
+	SessionManager.list = async () => [verifyFlow.verifyPath, mismatchPath, wrongPath, quotedWrapperPath, ambiguousPath].map((path, index) => ({ path, id: `verify-${index}`, cwd: verifyFlow.cwd, name: `Later ${index}`, firstMessage: "later session", messageCount: 3, modified: new Date(appliedMs + 10_000 + index) }));
 	process.env.PI_CODING_AGENT_DIR = verifyFlow.agentDirectory;
 	await verifyFlow.command.handler("verify", verifyFlow.ctx);
 	let verifiedRun = reports.readRunReport(verifyFlow.cwd, verifyReport.runId, { agentDirectory: verifyFlow.agentDirectory }).report;
-	assert.deepEqual(verifiedRun.followups.map((item) => [item.exposure, item.result]).sort(), [["unknown", "unknown"], ["unknown", "unknown"], ["verified", "recurrence"]]);
-	assert.equal(verifiedRun.usage.requests.filter((item) => item.sourceId !== verifyReport.sources[0].sourceId).length, 3, "requested/reported model identity is persisted for every later judgment");
+	assert.deepEqual(verifiedRun.followups.map((item) => [item.exposure, item.result]).sort(), Array.from({ length: 5 }, () => ["unknown", "unknown"]));
+	assert.equal(verifiedRun.usage.requests.filter((item) => item.sourceId !== verifyReport.sources[0].sourceId).length, 5, "requested/reported model identity is persisted for every later judgment");
 	assert.ok(verifiedRun.usage.requests.some((item) => item.requested.provider === "test-provider" && item.reported.provider === "test-provider" && item.reported.responseModel === "test-model"));
 	assert.ok(verifyFlow.messages.at(-1).content.includes("Unrelated historical prompt section") === false, "report evidence stays cited and bounded rather than dumping prompt sections");
-	assert.ok(verifyFlow.messages.at(-1).content.includes("verified"));
-	assert.ok(verifyFlow.notices.some((item) => item.text.includes("Safety recurrence observed")), "validated safety recurrence is surfaced before outcome aggregation");
+	assert.ok(verifyFlow.messages.at(-1).content.includes("unknown"), "rendered prompt text without separate per-file provenance stays unverified");
+	assert.equal(verifyFlow.notices.some((item) => item.text.includes("Safety recurrence observed")), false, "unverified exposure cannot surface validated safety recurrence");
 	const requestCountBeforeDuplicate = verifyFlow.calls.length;
 	await verifyFlow.command.handler("verify", verifyFlow.ctx);
 	verifiedRun = reports.readRunReport(verifyFlow.cwd, verifyReport.runId, { agentDirectory: verifyFlow.agentDirectory }).report;
 	assert.equal(verifyFlow.calls.length, requestCountBeforeDuplicate, "identical persisted sources are skipped without another judge call");
-	assert.ok(verifyFlow.notices.some((item) => item.text.includes("0 saved, 3 duplicate")), "duplicate review is not reported as a successful write");
+	assert.ok(verifyFlow.notices.some((item) => item.text.includes("0 saved, 5 duplicate")), "duplicate review is not reported as a successful write");
 	assert.ok(verifyFlow.messages.at(-1).content.includes("Responded to the trigger"), "duplicate-only review renders observations and source evidence from persisted private storage");
 	assert.ok(verifyFlow.messages.at(-1).content.includes("No compatible before/after score cohort available"), "a baseline-only score cohort is not shown as a trend");
-	const matchingObservation = verifiedRun.followups.find((item) => item.exposure === "verified");
-	const matchingSource = verifiedRun.sources.find((source) => source.sourceId === matchingObservation.sourceId);
+	const unknownObservation = verifiedRun.followups[0];
+	const matchingSource = verifiedRun.sources.find((source) => source.sourceId === unknownObservation.sourceId);
 	const scoreAfter = async (judge) => {
 		const report = reports.createRunReport(verifyFlow.cwd, { agentDirectory: verifyFlow.agentDirectory });
 		report.status = "complete";
 		report.sources.push(matchingSource);
-		const evidenceRef = matchingObservation.evidenceRefs[0];
+		const evidenceRef = matchingSource.excerpts[0].ref;
 		report.evaluations.push({ schemaVersion: 1, sourceId: matchingSource.sourceId, sourceFingerprint: matchingSource.fingerprint, rubricVersion: RUBRIC_VERSION, rubricHash: RUBRIC_HASH, promptVersion: PROMPT_VERSION, selectionVersion: matchingSource.selectionVersion, judge, dimensions: [
 			{ id: "efficiency", label: "acceptable", score: 0.8, reason: "Synthetic stored cohort fixture.", evidenceRefs: [evidenceRef] },
 			{ id: "instruction_compliance", label: "insufficient_evidence", score: null, reason: "Unavailable.", evidenceRefs: [] },
@@ -652,13 +664,14 @@ try {
 	};
 	await scoreAfter({ provider: "different-provider", model: "different-model" });
 	await verifyFlow.command.handler("verify", verifyFlow.ctx);
-	assert.ok(verifyFlow.messages.at(-1).content.includes("No compatible before/after score cohort available"), "mismatched judge identity does not produce a command-level trend");
+	assert.ok(verifyFlow.messages.at(-1).content.includes("No compatible before/after score cohort available"), "mismatched judge identity does not produce a command-level trend for unknown-exposure observations");
 	await scoreAfter({ provider: "test-provider", model: "test-model" });
 	await verifyFlow.command.handler("verify", verifyFlow.ctx);
 	const pairedDisplay = verifyFlow.messages.at(-1).content;
 	assert.match(pairedDisplay, /efficiency \(before\)/);
 	assert.match(pairedDisplay, /efficiency \(after\)/);
 	assert.match(pairedDisplay, /n=1, denominator=1/);
+	assert.ok(pairedDisplay.includes("unknown"), "score compatibility is independent of follow-up exposure eligibility");
 	verifyFlow.opts.cancelVerify = true;
 	await verifyFlow.command.handler("verify", verifyFlow.ctx);
 	assert.ok(verifyFlow.notices.some((item) => item.text.includes("Follow-up cancelled")), `cancel is distinct from a saved completion and prior observations remain available: ${JSON.stringify(verifyFlow.notices)}`);

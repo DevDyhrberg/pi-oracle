@@ -33,7 +33,7 @@ assert.equal(summary([mkObservation(2)], { sources: { ...sourceIndex, s2: unveri
 assert.equal(summary([mkObservation(0, "unknown", { opportunity: "unknown", exposure: "unknown" })]).counts.excludedUnknown, 1);
 assert.equal(summarizeFollowups({ ...intervention, status: "plan_saved" }, [mkObservation(0)], { sources: sourceIndex }).state, "unverified");
 
-const exactProjectContext = `<project_instructions path="${intervention.files[0].path}">\n${intervention.targetBehavior}\n</project_instructions>\n\n<project_instructions path="/repo/OTHER.md">\nUnrelated prompt section.\n</project_instructions>`;
+const exactProjectContext = `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${intervention.files[0].path}">\n${intervention.targetBehavior}\n</project_instructions>\n\n<project_instructions path="/repo/OTHER.md">\nUnrelated prompt section.\n</project_instructions>\n</project_context>`;
 const baseEvents = [
 	{ ref: "old", kind: "user", timestamp: "2025-01-01T00:00:00.000Z", text: "before" },
 	{ ref: "exposure", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:00:00.000Z", text: exactProjectContext },
@@ -52,9 +52,9 @@ const evaluated = await evaluateFollowup({ intervention, sourceResult, exposureP
 	if (requestIndex === 0) { assert.ok(bundle.availableRefs.length); return { kind: "needs_evidence", refs: [bundle.availableRefs[0].ref] }; }
 	return { schemaVersion: 1, interventionId: "i-1", sourceId: sourceResult.snapshot.sourceId, sourceFingerprint: sourceResult.snapshot.fingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: [bundle.events.at(-1).ref], reason: "Observed desired behavior", limitations: [] };
 } });
-assert.equal(requests, 2); assert.equal(evaluated.observation.result, "desired_behavior");
+assert.equal(requests, 2); assert.equal(evaluated.observation.result, "unknown"); assert.equal(evaluated.observation.exposure, "unknown", "rendered prompt sections are not independent per-file provenance");
 const safetyResult = await evaluateFollowup({ intervention, sourceResult, exposureProof: proof, safetyRelevant: true, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "recurrence", evidenceRefs: ["outcome"], reason: "Safety behavior recurred.", limitations: [] }) });
-assert.equal(safetyResult.safetyRecurrence, true, "validated safety recurrence is available before summary family deduplication");
+assert.equal(safetyResult.safetyRecurrence, false, "unverified exposure cannot validate safety recurrence");
 const model = { provider: "fake", id: "followup-test", contextWindow: 32_000, maxTokens: 4_000 };
 const providerCalls = [];
 let expandedRef;
@@ -78,8 +78,9 @@ assert.equal(providerCalls.length, 2, "production runner performs exactly one ex
 assert.deepEqual(providerCalls[0].request.tools, []);
 assert.equal(adapterResult.observation.evidenceRefs[0], expandedRef);
 assert.equal(evaluated.source.familyId, sourceResult.snapshot.familyId);
-await assert.rejects(() => evaluateFollowup({ intervention, sourceResult, exposureProof: proof, judge: async () => ({ schemaVersion: 1, interventionId: "i-1", sourceId: sourceResult.snapshot.sourceId, sourceFingerprint: sourceResult.snapshot.fingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["not-supplied"], reason: "x", limitations: [] }) }), /citations/);
-await assert.rejects(() => evaluateFollowup({ intervention, sourceResult, exposureProof: proof, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: [], reason: "Omitted citations", limitations: [] }) }), /citations/);
+const unprovenCitations = await evaluateFollowup({ intervention, sourceResult, exposureProof: proof, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["outcome"], reason: "Rendered prompt looked like an exposure proof.", limitations: [] }) });
+assert.equal(unprovenCitations.observation.exposure, "unknown");
+assert.equal(unprovenCitations.observation.result, "unknown");
 await assert.rejects(() => evaluateFollowup({ intervention, sourceResult, judge: async () => "not json" }), /Invalid follow-up fields/);
 const unexposed = await evaluateFollowup({ intervention, sourceResult, judge: async () => ({ schemaVersion: 1, interventionId: "i-1", sourceId: sourceResult.snapshot.sourceId, sourceFingerprint: sourceResult.snapshot.fingerprint, opportunity: "unknown", exposure: "unknown", result: "unknown", evidenceRefs: [], reason: "Exposure unavailable", limitations: [] }) });
 assert.equal(unexposed.observation.exposure, "unknown");
@@ -88,7 +89,7 @@ const currentDiskOnly = await evaluateFollowup({ intervention, sourceResult, exp
 assert.equal(currentDiskOnly.observation.exposure, "unknown");
 const mismatchedClaim = await evaluateFollowup({ intervention, sourceResult, exposureProof: { ...proof, sourceFingerprint: "wrong" }, judge: async () => ({ schemaVersion: 1, interventionId: "i-1", sourceId: sourceResult.snapshot.sourceId, sourceFingerprint: sourceResult.snapshot.fingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["outcome"], reason: "Model claimed success despite absent proof.", limitations: [] }) });
 assert.equal(mismatchedClaim.observation.result, "unknown", "a mismatched exposure claim cannot enter the successful outcome denominator");
-const negativeEvents = baseEvents.map((event) => event.ref === "exposure" ? { ...event, text: `<project_instructions path="${intervention.files[0].path}">\nDo not ${intervention.targetBehavior}\n</project_instructions>` } : event);
+const negativeEvents = baseEvents.map((event) => event.ref === "exposure" ? { ...event, text: `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${intervention.files[0].path}">\nDo not ${intervention.targetBehavior}\n</project_instructions>\n</project_context>` } : event);
 const negativeExposure = await evaluateFollowup({ intervention, sourceResult: { ...sourceResult, events: negativeEvents }, exposureProof: proof, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "unknown", evidenceRefs: [], reason: "The instruction explicitly denied the behavior.", limitations: [] }) });
 assert.equal(negativeExposure.observation.exposure, "unknown", "negative instruction mentions do not prove exposure");
 const laterProofEvents = baseEvents.map((event) => event.ref === "exposure" ? { ...event, timestamp: "2025-01-03T00:03:00.000Z" } : event);
@@ -97,12 +98,11 @@ assert.equal(laterProof.observation.exposure, "unknown", "later instructions can
 const hugeInstruction = `${intervention.targetBehavior}${" ".repeat(30_000)}`;
 const hugeIntervention = { ...intervention, files: [{ ...intervention.files[0], afterHash: digest(hugeInstruction) }] };
 const hugeSource = { ...sourceResult, snapshot: { ...sourceResult.snapshot, sourceId: "large-proof", fingerprint: digest("large-proof") }, events: [
-	{ ref: "huge-proof", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:00:00.000Z", text: `<project_instructions path="${intervention.files[0].path}">\n${hugeInstruction}\n</project_instructions>` },
+	{ ref: "huge-proof", kind: "instruction", section: "project_context", timestamp: "2025-01-03T00:00:00.000Z", text: `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${intervention.files[0].path}">\n${hugeInstruction}\n</project_instructions>\n</project_context>` },
 	{ ref: "huge-behavior", kind: "assistant", timestamp: "2025-01-03T00:01:00.000Z", text: "Run the check" },
 ] };
 const unpersistableProof = await evaluateFollowup({ intervention: hugeIntervention, sourceResult: hugeSource, exposureProof: { sourceId: hugeSource.snapshot.sourceId, sourceFingerprint: hugeSource.snapshot.fingerprint, evidenceRefs: ["huge-proof"] }, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["huge-behavior"], reason: "Observed behavior", limitations: [] }) });
-assert.equal(unpersistableProof.observation, null);
-assert.match(unpersistableProof.excluded, /storage budget/, "proof exceeding the bounded report budget cannot be saved as verified");
+assert.equal(unpersistableProof.observation.exposure, "unknown", "prompt bytes cannot establish exposure regardless of size");
 assert.equal((await evaluateFollowup({ intervention, sourceResult, currentFiles: { "/repo/AGENTS.md": "new-version" }, judge: async () => assert.fail("superseded must not be judged") })).superseded, true);
 assert.match((await evaluateFollowup({ intervention: { ...intervention, status: "partial" }, sourceResult, judge: async () => assert.fail("partial requires scope") })).excluded, /scope/);
 const partialResult = await evaluateFollowup({ intervention: { ...intervention, status: "partial" }, sourceResult, exposureProof: proof, confirmedPartialScope: intervention.targetBehavior, judge: async (_prompt, context) => ({ schemaVersion: 1, interventionId: "i-1", sourceId: context.identity.sourceId, sourceFingerprint: context.identity.sourceFingerprint, opportunity: "yes", exposure: "verified", result: "desired_behavior", evidenceRefs: ["outcome"], reason: "Observed in confirmed scope", limitations: [] }) });

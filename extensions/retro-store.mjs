@@ -461,6 +461,34 @@ export async function saveRunReport(report, { cwd, agentDirectory = getAgentDire
 	});
 }
 
+/** Validate the old claim before removing only its unsupported exposure and outcome fields. @param {any} report @param {any} item */
+function validateLegacyFollowupClaim(report, item) {
+	const keys = ["schemaVersion", "interventionId", "sourceId", "sourceFingerprint", "opportunity", "exposure", "result", "evidenceRefs", "reason", "limitations", "exposureRefs", "scopeConfirmation"];
+	if (!isRecord(item) || Object.keys(item).length !== keys.length || Object.keys(item).some((key) => !keys.includes(key)) || item.schemaVersion !== 1 || !isUuid(item.interventionId) || typeof item.sourceId !== "string" || typeof item.sourceFingerprint !== "string" || !["yes", "no", "unknown"].includes(item.opportunity) || item.exposure !== "verified" || !["desired_behavior", "recurrence", "mixed", "unknown"].includes(item.result) || !Array.isArray(item.evidenceRefs) || item.evidenceRefs.length > 20 || new Set(item.evidenceRefs).size !== item.evidenceRefs.length || item.evidenceRefs.some((ref) => typeof ref !== "string") || !Array.isArray(item.exposureRefs) || !item.exposureRefs.length || item.exposureRefs.length > 20 || new Set(item.exposureRefs).size !== item.exposureRefs.length || item.exposureRefs.some((ref) => typeof ref !== "string") || typeof item.reason !== "string" || !item.reason.trim() || item.reason.length > 2_000 || !Array.isArray(item.limitations) || item.limitations.length > 12 || item.limitations.some((text) => typeof text !== "string" || !text.trim() || text.length > 2_000) || item.scopeConfirmation !== null && typeof item.scopeConfirmation !== "string" || item.result !== "unknown" && (!item.evidenceRefs.length || item.opportunity !== "yes")) throw new Error("Invalid legacy follow-up observation schema or field types");
+	const source = report.sources?.find((/** @type {any} */ candidate) => candidate.sourceId === item.sourceId);
+	const citationRefs = new Set(source?.excerpts?.map((/** @type {any} */ excerpt) => excerpt.ref));
+	if (!source || source.fingerprint !== item.sourceFingerprint || [...item.evidenceRefs, ...item.exposureRefs].some((ref) => !citationRefs.has(ref))) throw new Error("Invalid legacy follow-up citation references");
+}
+
+/** Old reports can contain exposure claims based only on rendered project_context. Keep the report readable, but remove their outcome and safety significance. @param {any} report */
+function downgradeUnprovenFollowupExposure(report) {
+	if (!Array.isArray(report.followups)) return report;
+	for (const item of report.followups) {
+		if (item?.exposure !== "verified") continue;
+		validateLegacyFollowupClaim(report, item);
+		item.exposure = "unknown";
+		item.result = "unknown";
+		item.exposureRefs = [];
+		item.reason = "Legacy exposure claim is unverified because independent per-file provenance was not persisted.";
+		const limitation = "Legacy rendered-text-only exposure claims are not independently verifiable.";
+		if (!item.limitations.includes(limitation)) {
+			if (item.limitations.length < 12) item.limitations.push(limitation);
+			else item.limitations[11] = limitation;
+		}
+	}
+	return report;
+}
+
 /** Read one report. Unsupported, corrupt, or oversized data is returned as a warning, not executable input. @param {string} cwd @param {string} runId @param {{agentDirectory?:string}} [options] @returns {ReadRunReportResult} */
 export function readRunReport(cwd, runId, { agentDirectory = getAgentDirectory() } = {}) {
 	const path = reportPathFor(cwd, runId, agentDirectory);
@@ -472,7 +500,7 @@ export function readRunReport(cwd, runId, { agentDirectory = getAgentDirectory()
 		try { parsed = JSON.parse(readFileSync(path, "utf8")); }
 		catch { return { report: undefined, warning: "Run report is malformed JSON" }; }
 		if (!isRecord(parsed) || parsed.runId !== runId) return { report: undefined, warning: "Run report ID does not match its directory" };
-		try { return { report: validateRunReport(parsed, cwd, agentDirectory), warning: undefined }; }
+		try { return { report: validateRunReport(downgradeUnprovenFollowupExposure(parsed), cwd, agentDirectory), warning: undefined }; }
 		catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			return { report: undefined, warning: message.startsWith("Unsupported") ? message : `Invalid run report: ${message}` };

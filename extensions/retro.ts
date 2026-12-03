@@ -16,6 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { buildCandidateSynthesisPrompt, isExecutableCandidateV2, parseCandidatesObject, parseRetroCandidates, selectCandidateSynthesisInput, validateCandidateSynthesis, evidenceOriginsFor, type RetroCandidate, type RetroCandidatesPayload } from "./retro-parse.mjs";
 import { actionOptionsFor, formatFindingsList, formatInterventionSummary, formatScoreReport, formatScoreSummary, formatFollowupReport } from "./retro-ui.mjs";
 import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot, selectEvidence, expandEvidence } from "./retro-evidence.mjs";
@@ -221,7 +222,7 @@ function buildImplementationPrompt(accepted: AcceptedItem[], writingForAgentsDir
 					: a.kind === "skill"
 						? "Skill: set `disable-model-invocation: true` if user-invoked; `name` must match the directory."
 						: a.kind === "check"
-							? "Check: add or wire a test, lint, typecheck, or CI job. Do not write a skill or AGENTS.md for this item."
+							? `Check: add one manually run script named retro:check:${a.candidate.id} to the listed package.json. Preserve every existing field and script. Use read/grep/find/ls for inspection and write to submit the full manifest; edit and shell tools are blocked. The script must be a local check, not a lifecycle hook, CI job, install, publish, network call, or deployment. If that is not enough, leave the file unchanged and describe the remaining work as a proposal.`
 							: "Rule: a few lines in AGENTS.md; if detail is long, create/update a skill or doc and leave a pointer.";
 			return `${i + 1}. [${a.kind}/${a.scope}] ${a.candidate.title}
    Path: ${a.absolutePath}
@@ -237,13 +238,13 @@ function buildImplementationPrompt(accepted: AcceptedItem[], writingForAgentsDir
 ${writingForAgentsHint}
 ${accepted.some((a) => a.kind === "check") ? "A separately approved check action is agent-assisted and has no exact-final-diff guarantee." : ""}
 
-Write only the artifacts below. Do not edit unrelated product code unless an item is explicitly about adding/wiring a lint hook or CI job.
+Write only the listed local artifacts. Do not modify product code, CI workflows, hooks, deployment files, or remote settings. Recommend out-of-scope work in prose only.
 
 For each item:
 - Read the destination file or directory first.
 - **Rule**: append a short section to AGENTS.md; skip if an equivalent heading already exists.
 - **Skill**: update an existing skill directory if present; do not duplicate.
-- **Check**: add or wire the repo's own test, linter, hook, or CI. Start from package.json scripts. Not a prose rule.
+- **Check**: use existing local tooling. Do not install dependencies or run the script.
 ${accepted.some((a) => a.kind === "tool-plan") ? `
 ## Tool plan
 
@@ -416,6 +417,22 @@ function fileBytesAt(path: string): Buffer | undefined {
 	}
 }
 
+function isLocalCheckScriptWrite(path: string, script: string, content: unknown): boolean {
+	if (typeof content !== "string" || Buffer.byteLength(content) > 1024 * 1024) return false;
+	try {
+		const before = fileBytesAt(path);
+		if (!before) return false;
+		const current = JSON.parse(before.toString("utf8"));
+		const next = JSON.parse(content);
+		if (!current || typeof current !== "object" || Array.isArray(current) || !next || typeof next !== "object" || Array.isArray(next)) return false;
+		const { scripts: oldScripts = {}, ...oldFields } = current;
+		const { scripts: newScripts, ...newFields } = next;
+		if (!oldScripts || typeof oldScripts !== "object" || Array.isArray(oldScripts) || !newScripts || typeof newScripts !== "object" || Array.isArray(newScripts)) return false;
+		const { [script]: command, ...unchangedScripts } = newScripts;
+		return !Object.hasOwn(oldScripts, script) && typeof command === "string" && !!command.trim() && isDeepStrictEqual(unchangedScripts, oldScripts) && isDeepStrictEqual(newFields, oldFields);
+	} catch { return false; }
+}
+
 function gitWorktreeSnapshot(cwd: string): { files?: Map<string, string | null>; warning?: string } {
 	try {
 		const safeGit = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "--no-optional-locks", "--literal-pathspecs"];
@@ -482,7 +499,7 @@ export default function (pi: ExtensionAPI) {
 	let retroRunning = false;
 	let lastReviewPayload: RetroCandidatesPayload | undefined;
 	let planPaths: Set<string> | undefined;
-	let writePolicy: { paths: Set<string>; repoRoot?: string; kind: RetroKind } | undefined;
+	let writePolicy: { path: string; script: string } | undefined;
 	let writtenPlans = new Set<string>();
 	let trackedFiles: Map<string, Buffer | undefined> | undefined;
 	let trackedFilesOverflow = false;
@@ -577,20 +594,16 @@ export default function (pi: ExtensionAPI) {
 				if (writePolicy || planPaths) absolute = safePlanPath(absolute, ctx.cwd);
 			} catch { return { block: true, reason: "Retro rejected an ambiguous or unsafe mutation destination." }; }
 		}
+		if (writePolicy) {
+			if (["read", "grep", "find", "ls"].includes(event.toolName)) return;
+			if (event.toolName !== "write" || absolute !== writePolicy.path || !isLocalCheckScriptWrite(absolute, writePolicy.script, (event.input as Record<string, unknown>).content)) {
+				return { block: true, reason: `Local Check may only add the opt-in ${writePolicy.script} script to the approved package.json. No shell, CI, hooks, or other writes are authorized.` };
+			}
+		}
 		if (trackedFiles && absolute && !trackedFiles.has(absolute)) {
 			if (trackedFiles.size >= 256) { trackedFilesOverflow = true; return { block: true, reason: "Retro cannot safely track more than 256 write destinations." }; }
 			try { trackedFiles.set(absolute, fileBytesAt(absolute)); }
 			catch { trackedFilesOverflow = true; return { block: true, reason: "Retro cannot safely capture this file's baseline; write blocked." }; }
-		}
-		if (mutation && writePolicy) {
-			const separator = process.platform === "win32" ? "\\" : "/";
-			const inRepo = writePolicy.repoRoot && (absolute === writePolicy.repoRoot || absolute?.startsWith(`${writePolicy.repoRoot}${separator}`));
-			if (absolute && (writePolicy.paths.has(absolute) || inRepo)) return;
-			return { block: true, reason: "Retro approval permits writes only to its validated destination scope." };
-		}
-		if (writePolicy && ["rule", "skill", "check"].includes(writePolicy.kind)) {
-			if (["read", "grep", "find", "ls"].includes(event.toolName)) return;
-			return { block: true, reason: `${writePolicy.kind} implementation may use only read-only inspection and writes within its approved scope; other tools are blocked.` };
 		}
 		if (!planPaths) return;
 		if (["read", "grep", "find", "ls"].includes(event.toolName)) return;
@@ -1162,12 +1175,13 @@ export default function (pi: ExtensionAPI) {
 				try { await saveRunReport(report, { cwd: ctx.cwd }); } catch { ctx.ui.notify("Guidance inspection could not be saved privately; results are unsaved and no implementation action is available.", "error"); return; }
 				const blocker = inspection.snapshots.find((snapshot) => (snapshot.originalPath ?? snapshot.path) === target.path && (snapshot.unreadable || snapshot.oversized || snapshot.truncated || snapshot.omitted || snapshot.redacted || !snapshot.writable));
 				const baseline = inspection.snapshots[0];
-				const summary = baseline.missing ? "The target does not exist yet." : blocker ? "This target cannot be safely used for an automated change." : `Current target excerpt: ${truncate(baseline.content.trim() || "(empty file)", 320)}`;
+				const missingCheckManifest = kind === "check" && baseline.missing;
+				const summary = missingCheckManifest ? "Local Check needs an existing package.json. Consider this finding as a proposal only." : baseline.missing ? "The target does not exist yet." : blocker ? "This target cannot be safely used for an automated change." : `Current target excerpt: ${truncate(baseline.content.trim() || "(empty file)", 320)}`;
 				const nextAction = kind === "check" ? "Check — agent-assisted, separate approval required" : "Draft proposal (unapplied)";
-				const outcome = await ctx.ui.select(`Review target: ${basename(destination)}\n${destination}\n\n${summary}\nThis is a read-only check of today's files, not a verdict that the finding is already covered. Nothing has been written.`, [...(blocker ? [] : [nextAction]), "Skip this finding", "Manual review — inspection only"]);
+				const outcome = await ctx.ui.select(`Review target: ${basename(destination)}\n${destination}\n\n${summary}\nThis is a read-only check of today's files, not a verdict that the finding is already covered. Nothing has been written.`, [...(blocker || missingCheckManifest ? [] : [nextAction]), "Skip this finding", "Manual review — inspection only"]);
 				if (!actionSessionIsCurrent()) return;
 				if (kind === "check" && outcome === "Check — agent-assisted, separate approval required") {
-					const approved = await ctx.ui.confirm("Agent-assisted check implementation", `Implement this check in repo scope? This is a separate agent-assisted turn, not an exact-final-diff approval. No validation command from session evidence will be executed automatically.\n\n${candidate.title}\n${candidate.change}`);
+					const approved = await ctx.ui.confirm("Agent-assisted check implementation", `Allow one new opt-in local check script in ${destination}? Existing scripts and other files, including CI and deployment files, cannot be edited by this turn. The script is not run automatically.\n\n${candidate.title}\n${candidate.change}`);
 					if (!actionSessionIsCurrent()) return;
 					const checkDecision = approved ? "agent_assisted_approved" : "agent_assisted_declined";
 					const saved = await persistActionUpdate((next) => {
@@ -1184,7 +1198,7 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify(message, "error"); continue;
 					}
 					const item: AcceptedItem = { candidate, kind: "check", scope: "repo", absolutePath: destination };
-					writePolicy = { paths: new Set([destination]), repoRoot: inventory.projectRoot, kind: "check" };
+					writePolicy = { path: destination, script: `retro:check:${candidate.id}` };
 					try {
 						const turn = await runLoggedTurn(ctx, [item], buildImplementationPrompt([item], undefined));
 						const verificationCommands = turn.commands.filter((command) => command.isVerification);

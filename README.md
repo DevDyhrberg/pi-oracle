@@ -36,7 +36,9 @@ The action picker explains what happened, why it matters, and what to change. **
 | --- | --- |
 | **Rule or skill** | Review the exact draft before approving the write. Project and global targets are supported. Global inspection requires its own permission, separate from approval to write. |
 | **Tool plan** | Review and approve the Markdown draft. This saves a document; it does not build or install anything. |
-| **Check** | Separately approve a project-scoped agent turn to add or wire a check, such as a test or linter. There is no exact final diff to approve in advance. |
+| **Check** | Separately approve adding one opt-in `retro:check:*` script to the project's existing `package.json`. Existing scripts and other files are not writable in this turn, and the script is not run automatically. There is no exact final diff to approve in advance. |
+
+CI, deployment, hooks, and remote changes are proposals only. Implementation cannot run shell commands or query external systems. The configured model call is separate: Oracle asks before sending session evidence for review.
 
 The full colored diff appears above the approval prompt in Pi's transcript. Scroll back to review it; after deciding, use Pi's expand-output shortcut (usually `Ctrl+O`) to reopen it while it is still in memory. The session entry holds only a reference, not the diff. The draft stays in the private report and the preview is not sent to the model.
 

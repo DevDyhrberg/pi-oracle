@@ -71,6 +71,16 @@ try {
 	const version2Report = { ...legacySeed, schemaVersion: 2 }; delete version2Report.previewDecisions; delete version2Report.applyResults;
 	writeFileSync(legacyPath, JSON.stringify(version2Report));
 	assert.equal(readRunReport(legacyCwd, legacySeed.runId, { agentDirectory }).report.schemaVersion, 2, "version-2 reports remain readable after the v3 event extension");
+	const oldRubricEvaluation = { ...evaluation, rubricVersion: "1", rubricHash: "97cc7d4b97a77472dc9db387bfef9d70e203feaa8161370c636aec356964ea86", promptVersion: "1" };
+	const oldRubricReport = { ...legacySeed, evaluations: [oldRubricEvaluation], usage: report.usage };
+	const oldRubricBytes = JSON.stringify(oldRubricReport);
+	writeFileSync(legacyPath, oldRubricBytes);
+	assert.deepEqual(readRunReport(legacyCwd, legacySeed.runId, { agentDirectory }).report.evaluations[0], oldRubricEvaluation, "saved v1 scores remain readable");
+	assert.equal(findReusableEvaluation(legacyCwd, evaluation, { agentDirectory }), undefined, "v1 scores cannot satisfy a current-rubric request");
+	assert.equal(findReusableEvaluation(legacyCwd, oldRubricEvaluation, { agentDirectory }).runId, legacySeed.runId, "the cache fixture matches when the historical rubric is explicitly requested");
+	writeFileSync(legacyPath, JSON.stringify({ ...oldRubricReport, evaluations: [{ ...oldRubricEvaluation, rubricHash: RUBRIC_HASH }] }));
+	assert.match(readRunReport(legacyCwd, legacySeed.runId, { agentDirectory }).warning, /rubricHash mismatch/);
+	writeFileSync(legacyPath, oldRubricBytes);
 	const oldSelectionCwd=join(temp,"projects","old-selection"); mkdirSync(oldSelectionCwd,{recursive:true});
 	const oldSelectionReport=createRunReport(oldSelectionCwd,{agentDirectory});
 	const oldSelectionSource={...structuredClone(source),cwd:oldSelectionCwd,selectionVersion:"2"};

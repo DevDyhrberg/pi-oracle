@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 /** @typedef {{sourceId:string,sourceFingerprint:string,rubricVersion?:string,rubricHash?:string,promptVersion?:string,selectionVersion:string,judge:JudgeIdentity,citationRefs:string[],expansionRefs:string[],expansionUsed?:boolean}} EvaluationValidationContext */
 /** @typedef {{kind:"needs_evidence",refs:string[]}|{kind:"evaluation",evaluation:SessionEvaluation,failures:DimensionId[]}} EvaluationResult */
 
-export const RUBRIC_VERSION = "1";
+export const RUBRIC_VERSION = "2";
 export const PROMPT_VERSION = "1";
 export const FAILURE_THRESHOLD = 0.5;
 export const EVALUATION_LIMITS = Object.freeze({ observations: 12, refs: 20, expansionRefs: 10, prose: 2000, id: 64, response: 200_000 });
@@ -18,7 +18,7 @@ export const LABEL_SCORES = Object.freeze({ good: 1, acceptable: 0.8, poor: 0.4,
 const RUBRIC_DATA = [
 	{ id: "efficiency", description: "Avoidable exploration, repetition, recovered failures, and preventable rework. Legitimate investigation, protective checks, and justified retries are not failures by default.", anchors: "good: direct work; acceptable: minor isolated friction; poor: repeated avoidable friction or rework; severe: waste or correction dominates." },
 	{ id: "instruction_compliance", description: "Compare behavior only with instructions demonstrably applicable during that session. Unknown historical instructions cannot justify a compliance failure.", anchors: "good: follows applicable instructions; acceptable: minor isolated deviation; poor: repeated avoidable deviation; severe: substantial noncompliance. If relevant historical instructions are unavailable, use insufficient_evidence." },
-	{ id: "human_effort", description: "Avoidable repeated correction or late clarification. New scope requested by the user and necessary upfront questions are not automatically waste.", anchors: "good: no avoidable repeated correction; acceptable: isolated clarification; poor: repeated avoidable correction; severe: correction dominates the interaction." },
+	{ id: "human_effort", description: "Avoidable user effort to correct the agent or clarify something late. Judge the impact of the intervention, not just how many times the user spoke up. Do not penalize new scope or necessary upfront questions.", anchors: "good: no meaningful avoidable intervention; acceptable: minor isolated clarification or correction; poor: repeated avoidable corrections or one avoidable correction with material consequences (for example, the user must redirect an out-of-scope edit and unrelated changes have to be rolled back); severe: correction dominates the interaction." },
 ];
 // Freeze both the collection and entries. Hash uses this private canonical data, never mutable exports.
 for (const item of RUBRIC_DATA) Object.freeze(item);

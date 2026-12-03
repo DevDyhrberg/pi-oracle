@@ -20,7 +20,7 @@ In an idle Pi terminal UI, run `/retro` to pick one session or review up to the 
 
 ### Read the report
 
-Each session is scored on **efficiency**, **instruction compliance**, and **human effort**. The labels are `good` (1), `acceptable` (0.8), `poor` (0.4), and `severe` (0.2). `insufficient_evidence` and `not_applicable` are unscored. There is no overall grade, and missing historical instructions are not treated as violations.
+Each session is scored on **efficiency**, **instruction compliance**, and **human effort**. The labels are `good` (1), `acceptable` (0.8), `poor` (0.4), and `severe` (0.2). `insufficient_evidence` and `not_applicable` are unscored. There is no overall grade, and missing historical instructions are not treated as violations. For human effort, one material, avoidable correction can count as `poor`; a minor clarification or a genuine change in scope does not.
 
 Oracle checks the model's response and citations before using them. Cited observations can support a preventive change even when the session scores well. Oracle looks for a concrete way to reduce avoidable friction, not for something to change in every session. Read the cited evidence: a score describes the session, not developer productivity or why the problem happened. An unreadable source or failed score is reported as an error, not given a grade.
 

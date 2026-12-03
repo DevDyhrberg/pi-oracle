@@ -257,7 +257,10 @@ export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()
 			validateEvaluation(evaluation, {
 				sourceId: source.source.sourceId, sourceFingerprint: source.source.fingerprint, selectionVersion: source.source.selectionVersion,
 				judge: evaluation.judge, citationRefs: source.citationRefs, expansionRefs: source.expansionRefs,
-				rubricVersion: RUBRIC_VERSION, rubricHash: RUBRIC_HASH, promptVersion: PROMPT_VERSION,
+				// Validate the exact historical contract without treating its scores as current.
+				...(evaluation.rubricVersion === "1"
+					? { rubricVersion: "1", rubricHash: "97cc7d4b97a77472dc9db387bfef9d70e203feaa8161370c636aec356964ea86", promptVersion: "1" }
+					: { rubricVersion: RUBRIC_VERSION, rubricHash: RUBRIC_HASH, promptVersion: PROMPT_VERSION }),
 			});
 			if (!["2", SELECTION_VERSION].includes(evaluation.selectionVersion)) throw new Error(`selectionVersion ${evaluation.selectionVersion} is not supported`);
 			// Older selections remain readable, but exact-version cache matching prevents their reuse for new scoring.

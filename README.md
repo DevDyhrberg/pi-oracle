@@ -38,7 +38,9 @@ The action picker explains what happened, why it matters, and what to change. **
 | **Tool plan** | Review and approve the Markdown draft. This saves a document; it does not build or install anything. |
 | **Check** | Separately approve a project-scoped agent turn to add or wire a check, such as a test or linter. There is no exact final diff to approve in advance. |
 
-A declined preview leaves the target unchanged. Oracle rechecks the target before publishing, but the preview is not a lock against other processes. Back up guidance before approving; if you need to undo an edit, restore it manually. `pi remove <source>` removes the package declaration, not any edits. If an apply fails or is interrupted, check the target and report before retrying: a file may have changed even if Oracle couldn't save the result.
+The full colored diff appears above the approval prompt in Pi's transcript. Scroll back to review it; after deciding, use Pi's expand-output shortcut (usually `Ctrl+O`) to reopen it while it is still in memory. The session entry holds only a reference, not the diff. The draft stays in the private report and the preview is not sent to the model.
+
+Declining leaves the target unchanged. Oracle rechecks the target before publishing, but the preview is not a lock against other processes. Back up guidance before approving; if you need to undo an edit, restore it manually. `pi remove <source>` removes the package declaration, not any edits. If an apply fails or is interrupted, check the target and report before retrying: a file may have changed even if Oracle couldn't save the result.
 
 ## Follow up on a change
 

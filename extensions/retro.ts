@@ -24,7 +24,7 @@ import { runRetroModelCall } from "./retro-model";
 import { createRunReport, saveRunReport, saveIntervention, preflightInterventionStorage, findReusableEvaluation, listRunReports, readIntervention, readRunReport, saveFollowupObservation, countStoredRunReports, planRunReportPrune, pruneRunReports, PRUNE_KEEP_RUNS, PRUNE_MIN_AGE_DAYS, PRUNE_REMINDER_COUNT } from "./retro-store.mjs";
 import { evaluateFollowupWithModel } from "./retro-followup-runner";
 import { summarizeFollowups, compareFollowupScores } from "./retro-followup.mjs";
-import { addCreateTarget, applyApprovedProposal, buildProposalPrompt, exactProposalPreview, guidanceInventory, guidanceTargetChoices, inspectGuidance, paginatePreview, readProposalTarget, trustedGuidanceTarget, validateTextProposal } from "./retro-proposals.mjs";
+import { addCreateTarget, applyApprovedProposal, buildProposalPrompt, exactProposalPreview, guidanceInventory, guidanceTargetChoices, inspectGuidance, readProposalTarget, renderProposalPreview, trustedGuidanceTarget, validateTextProposal } from "./retro-proposals.mjs";
 
 const LATEST_COUNT = 10;
 const MODE_LATEST = "Latest 10 sessions (this repo)";
@@ -32,6 +32,7 @@ const MODE_PICK = "Select a session";
 const RETRO_REVIEW_MARKER = "The user invoked `/retro`.";
 const RETRO_PROMPT_TYPE = "retro-prompt";
 const RETRO_FINDINGS_TYPE = "retro-findings";
+const RETRO_PREVIEW_TYPE = "retro-proposal-preview";
 
 type RetroKind = "skill" | "rule" | "check" | "tool-plan";
 
@@ -484,6 +485,19 @@ export default function (pi: ExtensionAPI) {
 	let writtenPlans = new Set<string>();
 	let trackedFiles: Map<string, Buffer | undefined> | undefined;
 	let trackedFilesOverflow = false;
+	const previews = new Map<string, { header: string; diff: string; reviewing: boolean }>();
+	pi.registerEntryRenderer<string>(RETRO_PREVIEW_TYPE, (entry, { expanded, keyHint }, theme) => {
+		const preview = entry.data ? previews.get(entry.data) : undefined;
+		if (!preview) return new Text("Retro proposal preview is no longer in memory. The draft is retained in the private report.", 0, 0);
+		return {
+			invalidate() {},
+			render(width) {
+				if (!expanded && !preview.reviewing) return new Text(`Retro proposal preview (${keyHint("app.tools.expand", "to expand")})`, 0, 0).render(width);
+				return renderProposalPreview(preview.header, preview.diff, width, (kind, row) => theme.fg(kind, row));
+			},
+		};
+	});
+	pi.on("session_shutdown", () => { previews.clear(); });
 
 	async function runLoggedTurn(ctx: ExtensionCommandContext, items: AcceptedItem[], prompt: string): Promise<{ completed: boolean; aborted: boolean; error?: string; files: { path: string; beforeHash: string | null; afterHash: string | null }[]; commands: any[]; toolErrorCount: number; baselineUnknownPaths: string[]; coverageWarnings: string[] }> {
 		const projectRoot = realpathSync(ctx.cwd);
@@ -1225,31 +1239,20 @@ export default function (pi: ExtensionAPI) {
 					const currentBytes = readProposalTarget(proposal.targetPath, scope === "repo" ? inventory.projectRoot : inventory.globalRoot);
 					if ((currentBytes === null ? null : createHash("sha256").update(currentBytes).digest("hex")) !== proposal.beforeHash) throw new Error("Target changed since drafting; create a fresh proposal");
 					const preview = exactProposalPreview(proposal, capturedBytes);
-					const previewHeader = `${candidate.title}\nWhy this edit: ${proposal.rationale}\nExpected behavior: ${proposal.targetBehavior}\nTarget (${proposal.scope}): ${preview.path}${proposal.warnings.length ? `\nWarnings: ${proposal.warnings.join("; ")}` : ""}\n\nExact diff (␠ marks indentation, repeated or trailing spaces; ↳ marks a wrapped line):`;
-					const terminal = { columns: process.stdout.columns || Number(process.env.COLUMNS), rows: process.stdout.rows || Number(process.env.LINES) };
-					const pages = paginatePreview(`${previewHeader}\n\n${preview.diff}`, terminal);
-					const visited = new Set<number>();
-					let page = 0, reviewDecision: "reviewed" | "declined" | "cancelled" = "reviewed";
-					while (true) {
-						if ((process.stdout.columns || Number(process.env.COLUMNS)) !== terminal.columns || (process.stdout.rows || Number(process.env.LINES)) !== terminal.rows) throw new Error("Terminal resized during proposal review; restart the preview at the new size");
-						visited.add(page);
-						const choices = [...(page < pages.length - 1 ? ["Next page"] : []), ...(page > 0 ? ["Previous page"] : []), ...(visited.size === pages.length ? ["Finish review"] : []), "Decline preview"];
-						const choice = await ctx.ui.select(`Proposal preview — page ${page + 1}/${pages.length}\n\n${pages[page]}`, choices);
-						if (!actionSessionIsCurrent()) { reviewDecision = "cancelled"; break; }
-						if (!choice) { reviewDecision = "cancelled"; break; }
-						if (choice === "Decline preview") { reviewDecision = "declined"; break; }
-						if (choice === "Next page") page = Math.min(page + 1, pages.length - 1);
-						else if (choice === "Previous page") page = Math.max(0, page - 1);
-						else if (choice === "Finish review" && visited.size === pages.length) break;
-					}
+					const previewHeader = `${candidate.title}\nWhy this edit: ${proposal.rationale}\nExpected behavior: ${proposal.targetBehavior}\nTarget (${proposal.scope}): ${preview.path}\nProposal: ${preview.proposalId}${proposal.warnings.length ? `\nWarnings: ${proposal.warnings.join("; ")}` : ""}\n\nProposed diff (+ added, - removed). Whitespace markers preserve exact spacing.`;
+					const view = { header: previewHeader, diff: preview.diff, reviewing: true };
+					const previewKey = randomUUID();
+					previews.set(previewKey, view);
+					if (previews.size > 20) previews.delete(previews.keys().next().value!);
+					let finalChoice: string | undefined;
+					try {
+						// Only an opaque key goes into the session file; the full draft is already in the private report.
+						pi.appendEntry(RETRO_PREVIEW_TYPE, previewKey);
+						finalChoice = await ctx.ui.select(`Final decision — review the full diff above before applying\n${preview.path}\nProposal ${preview.proposalId}`, ["Decline — do not apply", "Apply exact proposal"]);
+					} finally { view.reviewing = false; }
+					if (!actionSessionIsCurrent()) return;
+					const reviewDecision = finalChoice === "Apply exact proposal" ? "reviewed" : finalChoice ? "declined" : "cancelled";
 					const previewEventBase = { proposalId: preview.proposalId, candidateId: proposal.candidateId, kind: proposal.kind, scope: preview.scope, path: preview.path, beforeHash: preview.beforeHash, afterHash: preview.afterHash, createdAt: new Date().toISOString() };
-					if (reviewDecision === "reviewed") {
-						if ((process.stdout.columns || Number(process.env.COLUMNS)) !== terminal.columns || (process.stdout.rows || Number(process.env.LINES)) !== terminal.rows) throw new Error("Terminal resized during proposal review; restart the preview at the new size");
-						const finalChoice = await ctx.ui.select(`Final decision — no write unless explicitly selected\n${preview.path}\nProposal ${preview.proposalId}`, ["Decline — do not apply", "Apply exact proposal"]);
-						if (!actionSessionIsCurrent()) return;
-						if (!finalChoice) reviewDecision = "cancelled";
-						else if (finalChoice !== "Apply exact proposal") reviewDecision = "declined";
-					}
 					if (reviewDecision !== "reviewed") {
 						const savedDecision = await persistPreviewDecision({ ...previewEventBase, decision: reviewDecision }, reviewDecision === "cancelled");
 						if (!savedDecision) return;

@@ -2,7 +2,7 @@ import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, link
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { generateUnifiedPatch, parseFrontmatter, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 export const GUIDANCE_LIMITS = Object.freeze({ inventory: 100, contentBytes: 32 * 1024, fileBytes: 64 * 1024 });
 export const PROPOSAL_LIMITS = Object.freeze({ contentBytes: 64 * 1024, promptBytes: 96 * 1024, prose: 2_000 });
@@ -74,39 +74,42 @@ export function exactProposalPreview(proposal, before) {
  if ((before && (!Buffer.from(beforeText, "utf8").equals(before) || beforeText.includes("\0"))) || !isUnicodeText(proposal.afterContent) || proposal.afterContent.includes("\0")) throw new Error("Binary or invalid Unicode text cannot be shown as an exact diff");
  const afterHash = sha256(Buffer.from(proposal.afterContent, "utf8"));
  if (afterHash === proposal.beforeHash) throw new Error("Unchanged proposals do not have a reviewable diff");
- const diff = generateUnifiedPatch(resolve(proposal.targetPath), beforeText, proposal.afterContent, 3);
+ const diff = generateUnifiedPatch(resolve(proposal.targetPath), beforeText, proposal.afterContent, 1);
  const lines = diff.split("\n"), firstHunk = lines.findIndex((line) => line.startsWith("@@ "));
  if (!diff || firstHunk < 0 || !lines.slice(firstHunk + 1).some((line) => line.startsWith("+") || line.startsWith("-")) || Buffer.byteLength(diff, "utf8") > 2 * 1024 * 1024) throw new Error("Complete exact diff is unavailable");
  return { proposalId: proposal.proposalId, path: resolve(proposal.targetPath), scope: proposal.scope, beforeHash: proposal.beforeHash, afterHash, diff, complete: true };
 }
-/** Escape characters that terminals or renderers can hide, normalize, or interpret. @param {string} text @param {number} [width] */
-export function renderPreviewText(text, width = 60) {
+/** Escape unsafe characters and preserve significant whitespace. @param {string} text @param {number} [width] @param {(line:string,row:string)=>string} [style] */
+export function renderPreviewText(text, width = 60, style = (_line, row) => row) {
  return text.split("\n").flatMap((line) => {
-  const chars = [...line];
-  const visible = chars.map((character, index) => {
+  const escaped = line.replace(/[\\⠀␠⇥↳<>\p{Cc}\p{Cf}\p{Zs}\p{Zl}\p{Zp}]/gu, (character) => {
+   if (character === " ") return " ";
    if (character === "\\") return "\\\\";
-   if (character === " ") {
-    // A blank cell that wrapping won't trim, with visible markers for indentation, repeated and trailing spaces.
-    return index > 0 && index < chars.length - 1 && !(index === 1 && /^[+-]/.test(line)) && !/\s/.test(chars[index - 1] + chars[index + 1]) ? "⠀" : "␠";
-   }
-   const code = character.codePointAt(0) ?? 0;
-   if (character === "⠀" || character === "␠" || character === "⇥" || character === "↳" || character === "<" || character === ">") return `<U+${code.toString(16).toUpperCase().padStart(4, "0")}>`;
    if (character === "\t") return "⇥";
-   return /[\p{Cc}\p{Cf}\p{Zs}\p{Zl}\p{Zp}]/u.test(character) ? `<U+${code.toString(16).toUpperCase().padStart(4, "0")}>` : character;
-  }).join("");
-  return wrapTextWithAnsi(visible, width).map((row, index) => index ? `↳ ${row}` : row);
+   return `<U+${(character.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}>`;
+  });
+  const visible = escaped.replace(/ +/g, (spaces, offset) => {
+   if (spaces.length > 1) return `<${spaces.length}×␠>`;
+   return offset === 0 || offset + 1 === escaped.length || (offset === 1 && /^[+-]/.test(escaped)) ? "␠" : " ";
+  });
+  let offset = 0;
+  return wrapTextWithAnsi(visible, width).map((row, index) => {
+   // The wrapper drops a separating space at a word break; show it on the continuation.
+   const space = visible[offset] === " " && !visible.startsWith(row, offset);
+   offset += row.length + Number(space);
+   return style(line, index ? `${space ? "↳␠" : "↳ "}${row}` : row);
+  });
  }).join("\n");
 }
-/** Render within the current terminal and reserve rows for Pi's selector chrome. @param {string} text @param {{columns?:number,rows?:number}|undefined} terminal */
-export function paginatePreview(text, terminal) {
- const { columns, rows } = terminal ?? {};
- if (typeof columns !== "number" || typeof rows !== "number" || !Number.isSafeInteger(columns) || !Number.isSafeInteger(rows) || columns < 50 || rows < 24) throw new Error("Terminal dimensions are unavailable or too small for a complete preview");
- const content = renderPreviewText(text, columns - 10).split("\n");
- const rowsPerPage = rows - 18;
- if (rowsPerPage < 1 || content.some((line) => visibleWidth(line) > columns - 8)) throw new Error("Complete preview display cannot be guaranteed in this terminal");
- const pages = [];
- for (let index = 0; index < content.length; index += rowsPerPage) pages.push(content.slice(index, index + rowsPerPage).join("\n"));
- return pages.length ? pages : [""];
+/** @param {string} header @param {string} diff @param {number} width @param {(kind:"success"|"error"|"muted",row:string)=>string} color */
+export function renderProposalPreview(header, diff, width, color) {
+ const prose = header.split("\n").flatMap((line) => wrapTextWithAnsi(line.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "�"), width));
+ let inHunk = false;
+ const patch = renderPreviewText(diff, width - 2, (line, row) => {
+  if (line.startsWith("@@ ")) inHunk = true;
+  return color(inHunk && line.startsWith("+") ? "success" : inHunk && line.startsWith("-") ? "error" : "muted", row);
+ });
+ return prose.concat("", patch.split("\n"));
 }
 /** @param {string} text */
 function isUnicodeText(text) {

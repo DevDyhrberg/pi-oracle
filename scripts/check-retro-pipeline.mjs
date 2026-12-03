@@ -9,7 +9,6 @@ import { createJiti } from "jiti";
 import { RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "../extensions/retro-review.mjs";
 const reports = await import("../extensions/retro-store.mjs");
 
-Object.defineProperties(process.stdout, { columns: { value: 80, configurable: true }, rows: { value: 24, configurable: true } });
 const root = fileURLToPath(new URL("..", import.meta.url));
 const piEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
 const { loadExtensions } = await import(new URL("./core/extensions/loader.js", piEntry));
@@ -233,16 +232,11 @@ async function scenario(name, opts = {}) {
 							opts.targetReview = { title, choices };
 							return resolve(opts.manualReview ? choices.at(-1) : opts.draft || opts.action === "Check" ? choices[0] : "Skip this finding");
 						}
-						if (title.startsWith("Proposal preview — page ")) {
-							(opts.previewPagesVisited ??= []).push(title.match(/page (\d+\/\d+)/)?.[1]);
-							(opts.previewText ??= []).push(title.replaceAll("⠀", " "));
-							if (opts.changeAfterPreview) writeFileSync(join(cwd, "AGENTS.md"), "external edit between preview and apply");
-							if (opts.cancelPreview) return resolve(undefined);
-							if (!opts.approveProposal && !opts.visitPreview) return resolve("Decline preview");
-						return resolve(choices.includes("Next page") ? "Next page" : "Finish review");
-						}
 						if (title.startsWith("Final decision —")) {
 							opts.finalDecisionShown = true;
+							assert.ok(opts.previewText?.length, "the transcript preview is posted before approval");
+							assert.deepEqual(choices, ["Decline — do not apply", "Apply exact proposal"]);
+							if (opts.changeAfterPreview) writeFileSync(join(cwd, "AGENTS.md"), "external edit between preview and apply");
 							if (opts.cancelFinalDecision) return resolve(undefined);
 							if (opts.failApprovalSave && !opts.reportLink) {
 								const reportRelative = [...fileBytes(scenarioAgentDir).keys()].find((path) => path.startsWith("retro/") && path.endsWith("/report.json"));
@@ -303,6 +297,14 @@ async function scenario(name, opts = {}) {
 	};
 	const runtime = loaded.runtime;
 	runtime.sendMessage = (message) => messages.push(message);
+	runtime.appendEntry = (customType, data) => {
+		assert.equal(customType, "retro-proposal-preview");
+		if (opts.failPreviewEntry) throw new Error("transcript unavailable");
+		assert.match(data, /^[a-f0-9-]{36}$/, "session file receives a reference, never draft content");
+		const render = (expanded) => extension.entryRenderers.get(customType)({ data }, { expanded, keyHint: () => "ctrl+o to expand" }, { fg: (_kind, text) => text }).render(100);
+		opts.previewText = render(false);
+		opts.renderPreview = render;
+	};
 	runtime.sendUserMessage = async (prompt) => {
 		opts.implementationPrompt = prompt;
 		if (opts.action === "Rule" || opts.action === "Skill") {
@@ -622,7 +624,7 @@ try {
 	const threeIntervention = JSON.parse(readFileSync(join(threeSessionSkill.agentDirectory, "retro", threeSessionReport.projectKey, "interventions", `${threeSessionReport.outcomes[0].interventionId}.json`), "utf8"));
 	assert.equal(threeIntervention.status, "applied");
 	assert.deepEqual(threeIntervention.files, [{ path: threeSkillPath, beforeHash: threeSkillBefore.hash, afterHash: createHash("sha256").update(threeSessionReport.proposals[0].afterContent, "utf8").digest("hex") }], "persisted intervention records exact target path and before/after hashes");
-	const threeSessionDecline = await scenario("three-session-skill-decline", { threeSessions: true, failed: true, action: "Skill", selectExistingSkill: true, draft: true, visitPreview: true });
+	const threeSessionDecline = await scenario("three-session-skill-decline", { threeSessions: true, failed: true, action: "Skill", selectExistingSkill: true, draft: true });
 	const declinedSkillPath = join(threeSessionDecline.cwd, ".pi", "skills", "existing-guide", "SKILL.md");
 	const declinedSkillReport = reports.listRunReports(threeSessionDecline.cwd, { agentDirectory: threeSessionDecline.agentDirectory }).reports[0];
 	const declinedSkill = declinedSkillReport.guidance.find((item) => item.target && item.path === declinedSkillPath);
@@ -692,7 +694,7 @@ try {
 	assert.match(approvedApply.opts.targetReview.title, /read-only check of today's files, not a verdict/);
 	assert.equal(approvedApply.opts.targetReview.choices[0], "Draft proposal (unapplied)");
 	assert.match(approvedApply.opts.previewText.join("\n"), /Why this edit: The validated session evidence/);
-	assert.doesNotMatch(approvedApply.opts.previewText.join("\n"), /Before SHA-256|<U\+0020>/);
+	assert.doesNotMatch(approvedApply.opts.previewText.join("\n"), /Before SHA-256|<U\+0020>|⠀/);
 	const approvedApplyReport = reports.listRunReports(approvedApply.cwd, { agentDirectory: approvedApply.agentDirectory }).reports[0];
 	assert.equal(readFileSync(join(approvedApply.cwd, "AGENTS.md"), "utf8"), approvedApplyReport.proposals[0].afterContent, "approval applies exactly the privately staged content");
 	assert.ok(approvedApplyReport.warnings.some((warning) => warning.startsWith("Applied ")), "apply result is persisted with actual hashes");
@@ -806,14 +808,20 @@ try {
 	const planRecord = JSON.parse(readFileSync(join(approvedPlan.agentDirectory, "retro", planReport.projectKey, "interventions", `${planReport.outcomes[0].interventionId}.json`), "utf8"));
 	assert.equal(planRecord.status, "plan_saved");
 	assert.ok(planRecord.limitations.some((text) => text.includes("ineligible")), "plan-only interventions cannot support implemented-tool claims");
-	const pagedApply = await scenario("paged-exact-preview", { failed: true, action: "Rule", draft: true, approveProposal: true, largeDraft: true });
-	assert.ok(pagedApply.opts.previewPagesVisited.length > 1 && new Set(pagedApply.opts.previewPagesVisited).size > 1, "long exact preview is navigated page by page before separate approval");
+	const longPreview = await scenario("long-transcript-preview", { failed: true, action: "Rule", draft: true, approveProposal: true, largeDraft: true });
+	assert.equal(longPreview.opts.previewText.filter((row) => row === "+preview line").length, 800, "the transcript contains every added line before approval");
+	assert.match(longPreview.opts.renderPreview(false).join("\n"), /ctrl\+o to expand/);
+	assert.equal(longPreview.opts.renderPreview(true).filter((row) => row === "+preview line").length, 800);
+	assert.ok(longPreview.messages.every((message) => !message.content.includes("+preview line")), "the diff never goes into a model-visible message");
 	const sequenced = await scenario("sequenced-same-file-proposals", { failed: true, action: "Rule", draft: true, conflictingDraft: true, approveProposal: true });
 	const sequencedReport = reports.listRunReports(sequenced.cwd, { agentDirectory: sequenced.agentDirectory }).reports[0];
 	assert.equal(sequencedReport.proposals.length, 2, "second same-file proposal is generated only after the first is applied");
 	assert.equal(sequencedReport.proposals[1].beforeHash, createHash("sha256").update(sequencedReport.proposals[0].afterContent, "utf8").digest("hex"), "second proposal uses fresh post-apply baseline");
 	assert.equal(sequencedReport.previewDecisions.filter((event) => event.decision === "approved").length, 2);
 	assert.equal(sequencedReport.applyResults.filter((result) => result.status === "applied").length, 2);
+	const blockedPreview = await scenario("preview-unavailable", { failed: true, action: "Rule", draft: true, approveProposal: true, failPreviewEntry: true });
+	assert.equal(blockedPreview.opts.finalDecisionShown, undefined, "no approval prompt if the preview cannot be posted");
+	assert.ok(!existsSync(join(blockedPreview.cwd, "AGENTS.md")));
 	const blockedApprovalSave = await scenario("approval-persistence-failure", { failed: true, action: "Rule", draft: true, approveProposal: true, failApprovalSave: true });
 	assert.ok(!existsSync(join(blockedApprovalSave.cwd, "AGENTS.md")), "approval persistence failure blocks target mutation");
 	assert.ok(blockedApprovalSave.notices.some((notice) => notice.text.includes("remains privately staged")), "approval persistence failure truthfully leaves the draft unapplied");
@@ -823,13 +831,11 @@ try {
 	assert.ok(staleApply.notices.some((notice) => /changed/i.test(notice.text)), `stale target blocks the approved write: ${JSON.stringify(staleApply.notices)}`);
 	const staleOutcomeReport = reports.listRunReports(staleApply.cwd, { agentDirectory: staleApply.agentDirectory }).reports[0];
 	assert.equal(JSON.parse(readFileSync(join(staleApply.agentDirectory, "retro", staleOutcomeReport.projectKey, "interventions", `${staleOutcomeReport.outcomes[0].interventionId}.json`), "utf8")).status, "failed", "pre-publication failure is recorded distinctly");
-	const cancelledApply = await scenario("cancelled-exact-preview", { failed: true, action: "Rule", draft: true, cancelPreview: true });
-	assert.ok(!existsSync(join(cancelledApply.cwd, "AGENTS.md")), "cancelling exact preview leaves target unchanged");
-	const cancelledFinal = await scenario("cancelled-final-selector", { failed: true, action: "Rule", draft: true, visitPreview: true, cancelFinalDecision: true });
+	const cancelledFinal = await scenario("cancelled-final-selector", { failed: true, action: "Rule", draft: true, cancelFinalDecision: true });
 	const cancelledFinalReport = reports.listRunReports(cancelledFinal.cwd, { agentDirectory: cancelledFinal.agentDirectory }).reports[0];
 	assert.equal(cancelledFinalReport.previewDecisions[0].decision, "cancelled", "Escape at final decision is recorded separately from decline");
 	assert.ok(!existsSync(join(cancelledFinal.cwd, "AGENTS.md")), "Escape at final decision writes nothing");
-	const declinedApply = await scenario("declined-apply", { failed: true, action: "Rule", draft: true, visitPreview: true });
+	const declinedApply = await scenario("declined-apply", { failed: true, action: "Rule", draft: true });
 	const finalDeclinedReport = reports.listRunReports(declinedApply.cwd, { agentDirectory: declinedApply.agentDirectory }).reports[0];
 	assert.equal(finalDeclinedReport.previewDecisions[0].decision, "declined", "explicit final decline is distinct from Escape cancellation");
 	assert.ok(!existsSync(join(declinedApply.cwd, "AGENTS.md")), "declining final selector leaves target absent");

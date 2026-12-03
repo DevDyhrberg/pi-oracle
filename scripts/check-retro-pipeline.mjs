@@ -156,6 +156,7 @@ async function scenario(name, opts = {}) {
 					const isSkill = opts.action === "Skill";
 					const isCheck = opts.action === "Check";
 					const candidate = { id: "missed-trigger", title: "Respond to the trigger", severity: 1, category: isPlan || isSkill ? "tools" : isCheck ? "checks" : "navigation", implementation: isPlan ? "tool-plan" : opts.ambiguousRecommendation ? "rule-or-skill" : isSkill ? "skill" : isCheck ? "check" : "rule", ...(opts.ambiguousRecommendation ? { recommended: opts.action === "Rule" ? "skill" : "rule" } : {}), evidence: "A repeated failure was observed.", why: "The trigger may not be recognized.", change: "Respond when the trigger occurs.", observationRefs: observations.map((item) => ({ sourceId: item.sourceId, evaluationId: item.evaluationId, observationId: item.observation.id })), evidenceRefs: [...new Set(observations.flatMap((item) => item.observation.evidenceRefs))], rootCause: observations[0].observation.rootCause, hypothesis: "The trigger may be unclear.", targetBehavior: "Respond when the trigger occurs." };
+					if (opts.titleOnlyRationale) candidate.why = `${candidate.title}.`;
 					const synthesized = opts.emptySynthesis ? [] : opts.conflictingDraft ? [candidate, { ...candidate, id: "second-candidate" }] : [candidate];
 					const synthPayload = opts.legacySynthesis ? { candidates: synthesized } : opts.malformedSynthesis ? { schemaVersion: 2, candidates: [{ ...candidate, observationRefs: [{ sourceId: "foreign", evaluationId: "foreign", observationId: "x" }] }] } : { schemaVersion: 2, candidates: synthesized };
 					const response = { role: "assistant", content: [{ type: "text", text: JSON.stringify(synthPayload) }], provider: "test-provider", model: "test-model", responseModel: "test-model", usage: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 40, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() };
@@ -225,9 +226,13 @@ async function scenario(name, opts = {}) {
 					if (title === "Retro scoring in progress" && opts.midCancel) setTimeout(() => resolve("Cancel scoring"), 0);
 					if (title === "Retro candidate synthesis in progress" && opts.cancelSynthesis) setTimeout(() => resolve("Cancel scoring"), 0);
 						if (title === "Inspect existing guidance target") return resolve(opts.selectPackagedSkill ? choices.find((choice) => choice.includes("repo/package:fixture-package")) : opts.selectExistingSkill ? choices[0] : choices.at(-1));
-						if (title.startsWith("Guidance inspected:")) return resolve(opts.manualReview ? choices.at(-1) : opts.draft || opts.action === "Check" ? choices[1] : choices[0]);
+						if (title.startsWith("Review target:")) {
+							opts.targetReview = { title, choices };
+							return resolve(opts.manualReview ? choices.at(-1) : opts.draft || opts.action === "Check" ? choices[0] : "Skip this finding");
+						}
 						if (title.startsWith("Proposal preview — page ")) {
 							(opts.previewPagesVisited ??= []).push(title.match(/page (\d+\/\d+)/)?.[1]);
+							(opts.previewText ??= []).push(title.replaceAll("⠀", " "));
 							if (opts.changeAfterPreview) writeFileSync(join(cwd, "AGENTS.md"), "external edit between preview and apply");
 							if (opts.cancelPreview) return resolve(undefined);
 							if (!opts.approveProposal && !opts.visitPreview) return resolve("Decline preview");
@@ -243,6 +248,7 @@ async function scenario(name, opts = {}) {
 							return resolve(opts.approveProposal ? "Apply exact proposal" : "Decline — do not apply");
 						}
 						if (title === "Retro proposal drafting in progress" && opts.cancelDraft) setTimeout(() => resolve("Cancel scoring"), 0);
+					if (title.startsWith("Choose action:")) opts.actionTitle = title;
 					if (title.startsWith("Choose action:") && (opts.action === "inspect-skip" || opts.action === "inspect-cancel")) return resolve(actionSelections++ === 0 ? "Inspect cited evidence" : "Skip");
 					if (title.startsWith("Choose action:") && opts.action === "cancel-action") return resolve(undefined);
 					if (title.startsWith("Choose action:") && opts.action) {
@@ -252,7 +258,7 @@ async function scenario(name, opts = {}) {
 					}
 					if (title.startsWith("Choose action:")) return resolve("Skip");
 					if (title === "Scope for Respond to the trigger") return resolve(opts.scope ?? "Repo");
-					if (title.startsWith("Cited bounded evidence:")) { opts.inspected = choices; return resolve(opts.action === "inspect-cancel" ? undefined : choices[0]); }
+					if (title.startsWith("Cited evidence ")) { opts.inspected = title; return resolve(opts.action === "inspect-cancel" ? undefined : choices[0]); }
 					uiOptions.signal.addEventListener("abort", () => resolve(undefined), { once: true });
 				});
 			},
@@ -676,6 +682,10 @@ try {
 	assert.ok(redactedRoundTrip.guidance.filter((item) => item.candidateId === "missed-trigger").reduce((sum, item) => sum + Buffer.byteLength(item.content), 0) <= 32 * 1024);
 	assert.equal(redactedSecondary.opts.implementationPrompt, undefined);
 	const approvedApply = await scenario("approved-exact-apply", { failed: true, action: "Rule", draft: true, approveProposal: true });
+	assert.match(approvedApply.opts.targetReview.title, /read-only check of today's files, not a verdict/);
+	assert.equal(approvedApply.opts.targetReview.choices[0], "Draft proposal (unapplied)");
+	assert.match(approvedApply.opts.previewText.join("\n"), /Why this edit: The validated session evidence/);
+	assert.doesNotMatch(approvedApply.opts.previewText.join("\n"), /Before SHA-256|<U\+0020>/);
 	const approvedApplyReport = reports.listRunReports(approvedApply.cwd, { agentDirectory: approvedApply.agentDirectory }).reports[0];
 	assert.equal(readFileSync(join(approvedApply.cwd, "AGENTS.md"), "utf8"), approvedApplyReport.proposals[0].afterContent, "approval applies exactly the privately staged content");
 	assert.ok(approvedApplyReport.warnings.some((warning) => warning.startsWith("Applied ")), "apply result is persisted with actual hashes");
@@ -1020,11 +1030,17 @@ try {
 	const invalidSynthesis = await scenario("invalid-synthesis-summary", { failed: true, legacySynthesis: true });
 	assert.match(invalidSynthesis.messages[0].details.summary, /Couldn’t generate findings\. Scores are still available\./);
 	assert.match(invalidSynthesis.messages[0].content, /Synthesis did not return a v2 provenance payload/);
+	const titleOnly = await scenario("title-only-rationale", { failed: true, titleOnlyRationale: true });
+	assert.match(titleOnly.messages[0].content, /withheld because their rationale was missing or repeated the title/);
+	assert.equal(reports.listRunReports(titleOnly.cwd, { agentDirectory: titleOnly.agentDirectory }).reports[0].candidates.length, 0);
 	const foreignSynthesis = await scenario("foreign-synthesis-observation", { failed: true, malformedSynthesis: true });
 	assert.match(foreignSynthesis.messages[0].content, /Candidate cites an unavailable observation/);
 	assert.equal(reports.listRunReports(foreignSynthesis.cwd, { agentDirectory: foreignSynthesis.agentDirectory }).reports[0].candidates.length, 0);
 	const inspectedAndSkipped = await scenario("inspect-and-skip", { failed: true, action: "inspect-skip" });
-	assert.ok(inspectedAndSkipped.opts.inspected?.length, "cited excerpts can be inspected before deciding");
+	assert.match(inspectedAndSkipped.opts.actionTitle, /Why change it: The trigger may not be recognized\./);
+	assert.match(inspectedAndSkipped.opts.inspected, /What this shows: A preventable failure was repeated\./);
+	assert.match(inspectedAndSkipped.opts.inspected, /Why it matters: The trigger may not be recognized\./);
+	assert.doesNotMatch(inspectedAndSkipped.opts.inspected, /"entryId"|"blockIndex"/);
 	const inspectSkipReport = reports.listRunReports(inspectedAndSkipped.cwd, { agentDirectory: inspectedAndSkipped.agentDirectory }).reports[0];
 	assert.deepEqual(inspectSkipReport.decisions, [{ candidateId: "missed-trigger", decision: "skipped" }]);
 	const actionCancelled = await scenario("cancel-action", { failed: true, action: "cancel-action" });

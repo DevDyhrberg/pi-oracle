@@ -30,6 +30,8 @@ A cached evaluation is reusable only when the source fingerprint, rubric, prompt
 
 ### Act on a finding (optional)
 
+The action picker explains what happened, why it matters, and what to change. **Inspect cited evidence** shows the observation that supports the finding, with a session excerpt where available. **Review target** is a separate, read-only check of the file that would be edited today. It does not decide whether the finding is already covered. You can skip the finding or continue to draft review without writing anything.
+
 | Action | What you approve |
 | --- | --- |
 | **Rule or skill** | Review the exact draft before approving the write. Project and global targets are supported. Global inspection requires its own permission, separate from approval to write. |

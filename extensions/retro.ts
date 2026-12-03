@@ -1005,7 +1005,11 @@ export default function (pi: ExtensionAPI) {
 							(report.usage as { requests: unknown[] }).requests.push({ sourceId: bounded.sources[0].sourceId, requestIndex: 2, requested: { ...response.requested, responseModel: null }, reported: { provider: response.actual.provider, model: response.actual.model, responseModel: response.actual.responseModel }, usage: response.usage ? { status: "available", value: response.usage } : { status: "unavailable" } });
 							const parsed = parseCandidatesObject(response.text);
 							if (!parsed || parsed.schemaVersion !== 2) throw new Error("Synthesis did not return a v2 provenance payload");
-							candidates = validateCandidateSynthesis(parsed, bounded.sources).candidates;
+							const validated = validateCandidateSynthesis(parsed, bounded.sources).candidates;
+							const normalized = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+							candidates = validated.filter(({ why, title, change, evidence }) => normalized(why) && ![title, change, evidence].some((text) => normalized(text) === normalized(why)));
+							if (candidates.length < validated.length) report.warnings.push(`${validated.length - candidates.length} proposed changes withheld because their rationale was missing or repeated the title, change, or evidence.`);
+							synthesis.unavailable = validated.length > 0 && candidates.length === 0;
 							report.candidates = candidates;
 							synthesis.reviewed = bounded.input.observations.length;
 						}, "Retro candidate synthesis in progress");
@@ -1021,7 +1025,7 @@ export default function (pi: ExtensionAPI) {
 				if (sessionClosing || ctx.sessionManager.getSessionId() !== runSessionId) return;
 				const scoreDisplay = formatScoreReport(report, prepared.map(({ bundle }) => bundle));
 				const displayCandidates = candidates.map((candidate) => ({ ...candidate, evidence: `${candidate.evidence}\nSource sessions: ${candidate.observationRefs?.map((ref) => { const source = report.sources.find((item) => item.sourceId === ref.sourceId); return source?.name ?? source?.sessionId ?? ref.sourceId; }).join(", ") ?? "unknown"}` }));
-				const display = candidates.length ? `${scoreDisplay}\n\n${formatFindingsList(displayCandidates)}\n\nImplementation is agent-assisted; this is not an exact preapproved diff. Recurrence is code-derived; limitations are shown per finding.` : scoreDisplay;
+				const display = candidates.length ? `${formatFindingsList(displayCandidates)}\n\n${scoreDisplay}` : scoreDisplay;
 				const summary = formatScoreSummary(report, candidates.map(({ title }) => title), reused, synthesis);
 				const newPruneReminder = startingPruneReminder ? "" : pruneReminderFor(ctx.cwd);
 				ctx.ui.notify(`Report saved. ${report.evaluations.length} scored, ${errors.length} failed, ${reused} reused.${newPruneReminder ? ` ${newPruneReminder}` : ""}`, "info");
@@ -1052,13 +1056,29 @@ export default function (pi: ExtensionAPI) {
 				if (!isExecutableCandidateV2(candidate)) continue;
 				let action: string | undefined;
 				while (true) {
-					action = await ctx.ui.select(`Choose action: ${candidate.title}`, [...actionOptionsFor(candidate).filter((option) => option !== "Skip"), "Inspect cited evidence", "Skip"]);
+					action = await ctx.ui.select(`Choose action: ${candidate.title}\n\nWhat happened: ${truncate(candidate.evidence, 260)}\nWhy change it: ${truncate(candidate.why, 320)}\nProposed change: ${truncate(candidate.change, 260)}`, [...actionOptionsFor(candidate).filter((option) => option !== "Skip"), "Inspect cited evidence", "Skip"]);
 					if (!actionSessionIsCurrent()) return;
 					if (action !== "Inspect cited evidence") break;
-					const excerpts = (candidate.evidenceRefs ?? []).map((ref) => { const item = report.sources.flatMap((source) => source.excerpts.map((excerpt) => ({ source, excerpt }))).find(({ excerpt }) => excerpt.ref === ref); return item ? `${item.source.name ?? item.source.sessionId} — ${ref}: ${truncate(item.excerpt.text, 800)}` : `${ref}: unavailable`; });
-					const inspected = await ctx.ui.select(`Cited bounded evidence: ${candidate.title}`, excerpts.length ? excerpts : ["No excerpts available"]);
-					if (!actionSessionIsCurrent()) return;
-					if (inspected === undefined) { action = undefined; break; }
+					const cited = candidate.observationRefs?.flatMap(({ sourceId, observationId }) => {
+						const source = report.sources.find((item) => item.sourceId === sourceId);
+						const observation = report.evaluations.find((item) => item.sourceId === sourceId)?.observations.find((item) => item.id === observationId);
+						return source && observation ? [{ source, observation }] : [];
+					}) ?? [];
+					for (let index = 0; index < cited.length;) {
+						const { source, observation } = cited[index];
+						const excerpt = source.excerpts.find(({ ref }) => observation.evidenceRefs.includes(ref) && candidate.evidenceRefs?.includes(ref));
+						let quote = "No readable excerpt.";
+						if (excerpt) try {
+							const event = JSON.parse(excerpt.text);
+							const text = event.text ?? (typeof event.arguments === "string" ? event.arguments : event.arguments?.command);
+							quote = `${event.toolName ?? event.kind}: ${typeof text === "string" ? truncate(text.replace(/\s+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, ""), 300) : "recorded action; see observation above"}`;
+						} catch { /* The cited observation is still useful if its excerpt cannot be displayed. */ }
+						const choice = await ctx.ui.select(`Cited evidence ${index + 1}/${cited.length}: ${candidate.title}\n\nSession: ${source.name ?? source.sessionId}\nWhat this shows: ${truncate(observation.summary, 340)}\nWhy it matters: ${truncate(candidate.why, 280)}\nExample excerpt: ${quote}`, ["Back to finding", ...(index + 1 < cited.length ? ["Next observation"] : []), ...(index > 0 ? ["Previous observation"] : [])]);
+						if (!actionSessionIsCurrent()) return;
+						if (choice === "Next observation") index++;
+						else if (choice === "Previous observation") index--;
+						else break;
+					}
 				}
 				if (!action) {
 					if (!(await saveDecision(candidate.id, "cancelled"))) return;
@@ -1109,8 +1129,10 @@ export default function (pi: ExtensionAPI) {
 				report.updatedAt = new Date().toISOString();
 				try { await saveRunReport(report, { cwd: ctx.cwd }); } catch { ctx.ui.notify("Guidance inspection could not be saved privately; results are unsaved and no implementation action is available.", "error"); return; }
 				const blocker = inspection.snapshots.find((snapshot) => (snapshot.originalPath ?? snapshot.path) === target.path && (snapshot.unreadable || snapshot.oversized || snapshot.truncated || snapshot.omitted || snapshot.redacted || !snapshot.writable));
-				const summary = inspection.snapshots.map((snapshot) => `${snapshot.path} [${snapshot.scope}/${snapshot.origin}] ${snapshot.missing ? "missing" : snapshot.unreadable ? "unreadable" : snapshot.omitted ? "omitted" : `SHA-256 ${snapshot.hash ?? "unavailable"}${snapshot.truncated ? " (truncated)" : ""}`}\n${truncate(snapshot.content, 600) || "(no readable content)"}`).join("\n\n");
-				const outcome = await ctx.ui.select(`Guidance inspected: ${basename(destination)}${blocker ? " — manual review required" : ""}\n\n${truncate(summary, 3_000)}`, ["Already covered — skip", ...(kind === "check" ? ["Check — agent-assisted, separate approval required"] : ["Draft proposal (unapplied)" ]), "Manual review — inspection only"]);
+				const baseline = inspection.snapshots[0];
+				const summary = baseline.missing ? "The target does not exist yet." : blocker ? "This target cannot be safely used for an automated change." : `Current target excerpt: ${truncate(baseline.content.trim() || "(empty file)", 320)}`;
+				const nextAction = kind === "check" ? "Check — agent-assisted, separate approval required" : "Draft proposal (unapplied)";
+				const outcome = await ctx.ui.select(`Review target: ${basename(destination)}\n${destination}\n\n${summary}\nThis is a read-only check of today's files, not a verdict that the finding is already covered. Nothing has been written.`, [...(blocker ? [] : [nextAction]), "Skip this finding", "Manual review — inspection only"]);
 				if (!actionSessionIsCurrent()) return;
 				if (kind === "check" && outcome === "Check — agent-assisted, separate approval required") {
 					const approved = await ctx.ui.confirm("Agent-assisted check implementation", `Implement this check in repo scope? This is a separate agent-assisted turn, not an exact-final-diff approval. No validation command from session evidence will be executed automatically.\n\n${candidate.title}\n${candidate.change}`);
@@ -1203,13 +1225,7 @@ export default function (pi: ExtensionAPI) {
 					const currentBytes = readProposalTarget(proposal.targetPath, scope === "repo" ? inventory.projectRoot : inventory.globalRoot);
 					if ((currentBytes === null ? null : createHash("sha256").update(currentBytes).digest("hex")) !== proposal.beforeHash) throw new Error("Target changed since drafting; create a fresh proposal");
 					const preview = exactProposalPreview(proposal, capturedBytes);
-					const evidenceText = proposal.evidenceRefs.map((ref: string) => {
-						const found = report.sources.flatMap((source) => source.excerpts.map((excerpt) => ({ source, excerpt }))).find(({ excerpt }) => excerpt.ref === ref);
-						if (!found) return `${ref}: unavailable`;
-						try { const event = JSON.parse(found.excerpt.text); return `${found.source.name ?? found.source.sessionId} — ${ref}: ${event.text ?? found.excerpt.text}`; }
-						catch { return `${found.source.name ?? found.source.sessionId} — ${ref}: ${found.excerpt.text}`; }
-					}).join("\n");
-					const previewHeader = `Exact ${proposal.kind} proposal — ${proposal.scope}\nPath: ${preview.path}\nProposal: ${preview.proposalId}\nRationale: ${proposal.rationale}\nEvidence:\n${evidenceText}\nWarnings: ${proposal.warnings.join("; ") || "none"}\nBefore SHA-256: ${preview.beforeHash ?? "absent"}\nAfter SHA-256: ${preview.afterHash}`;
+					const previewHeader = `${candidate.title}\nWhy this edit: ${proposal.rationale}\nExpected behavior: ${proposal.targetBehavior}\nTarget (${proposal.scope}): ${preview.path}${proposal.warnings.length ? `\nWarnings: ${proposal.warnings.join("; ")}` : ""}\n\nExact diff (␠ marks indentation, repeated or trailing spaces; ↳ marks a wrapped line):`;
 					const terminal = { columns: process.stdout.columns || Number(process.env.COLUMNS), rows: process.stdout.rows || Number(process.env.LINES) };
 					const pages = paginatePreview(`${previewHeader}\n\n${preview.diff}`, terminal);
 					const visited = new Set<number>();

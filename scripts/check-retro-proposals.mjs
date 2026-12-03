@@ -165,7 +165,8 @@ try {
  const exactPreview = exactProposalPreview(applicable, Buffer.from(draftSnapshot.content));
  assert.ok(exactPreview.complete && exactPreview.diff.includes("Focused rule") && exactPreview.diff.includes("Existing unrelated section"));
  const visible = renderPreviewText("␠ ⇥ <U+001B>\t\r\u001b\u202e", 200);
- assert.equal(visible, "<U+2420><U+0020><U+21E5><U+0020><U+003C>U+001B<U+003E>⇥<U+000D><U+001B><U+202E>", "literal marker glyphs and text differ from the space/tab/control characters they represent");
+ assert.equal(visible, "<U+2420>⠀<U+21E5>⠀<U+003C>U+001B<U+003E>⇥<U+000D><U+001B><U+202E>", "literal marker glyphs and text differ from the space/tab/control characters they represent");
+ assert.equal(renderPreviewText("  one word  ⠀ ", 200), "␠␠one⠀word␠␠<U+2800>␠", "ordinary spaces look blank without hiding significant whitespace or literal marker characters");
  assert.deepEqual(paginatePreview("a\nb\nc\nd", { columns: 80, rows: 24 }), ["a\nb\nc\nd"], "preview pagination uses available terminal rows");
  assert.throws(() => paginatePreview("content", undefined), /dimensions are unavailable/);
  assert.throws(() => paginatePreview("content", { columns: 49, rows: 24 }), /too small/);

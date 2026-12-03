@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isExecutableCandidateV2, parseCandidatesObject, parseRetroCandidates, selectCandidateSynthesisInput, validateCandidateSynthesis, evidenceOriginsFor, type RetroCandidate, type RetroCandidatesPayload } from "./retro-parse.mjs";
+import { buildCandidateSynthesisPrompt, isExecutableCandidateV2, parseCandidatesObject, parseRetroCandidates, selectCandidateSynthesisInput, validateCandidateSynthesis, evidenceOriginsFor, type RetroCandidate, type RetroCandidatesPayload } from "./retro-parse.mjs";
 import { actionOptionsFor, formatFindingsList, formatInterventionSummary, formatScoreReport, formatScoreSummary, formatFollowupReport } from "./retro-ui.mjs";
 import { extractCurrentBranch, extractJsonl, verifyJsonlSnapshot, selectEvidence, expandEvidence } from "./retro-evidence.mjs";
 import { buildEvaluationPrompt, parseEvaluationResponse, validateEvaluation, RUBRIC_HASH, RUBRIC_VERSION, PROMPT_VERSION } from "./retro-review.mjs";
@@ -1001,8 +1001,7 @@ export default function (pi: ExtensionAPI) {
 						report.warnings.push("All failed observations exceeded the complete serialized synthesis-input bound; no candidate request was sent.");
 					} else try {
 						await withCancelDialog(ctx, workflow, async () => {
-							const prompt = `Group only the supplied validated failed-dimension observations into up to 10 preventive findings. Return one JSON object: {"schemaVersion":2,"candidates":[...]}. Include shared cause, observed evidence, uncertainty and the smallest preventive remedy; distinguish stale instructions, missed triggers, missing configuration/checks and legitimate exploration. Mechanical problems must use checks/check, never a rule or skill workaround. Use only supplied observation/evidence references. Do not provide recurrence counts, impact, or elapsed-time/cost claims. Candidate fields: id, title, severity (1 highest), category, implementation, optional recommended, evidence, why, change, observationRefs, evidenceRefs, rootCause, hypothesis (string or null), targetBehavior. Input JSON follows:\n${JSON.stringify(bounded.input)}`;
-							const response = await runRetroModelCall(ctx, { systemPrompt: "Synthesize evidence-backed Retro findings. Return contract JSON only; no tools.", userPrompt: prompt, signal: workflow.signal });
+							const response = await runRetroModelCall(ctx, { systemPrompt: "Synthesize evidence-backed Retro findings. Return contract JSON only; no tools.", userPrompt: buildCandidateSynthesisPrompt(bounded.input), signal: workflow.signal });
 							(report.usage as { requests: unknown[] }).requests.push({ sourceId: bounded.sources[0].sourceId, requestIndex: 2, requested: { ...response.requested, responseModel: null }, reported: { provider: response.actual.provider, model: response.actual.model, responseModel: response.actual.responseModel }, usage: response.usage ? { status: "available", value: response.usage } : { status: "unavailable" } });
 							const parsed = parseCandidatesObject(response.text);
 							if (!parsed || parsed.schemaVersion !== 2) throw new Error("Synthesis did not return a v2 provenance payload");

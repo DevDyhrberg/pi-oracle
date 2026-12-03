@@ -613,6 +613,12 @@ try {
 	assert.equal(reports.listRunReports(threeSessionDecline.cwd, { agentDirectory: threeSessionDecline.agentDirectory }).reports[0].previewDecisions[0].decision, "declined");
 	const scoreOnly = await scenario("score-only", { failed: true, action: "tool-plan" });
 	assert.equal(scoreOnly.calls.length, 2, "one evaluation request and one synthesis request for the selected source");
+	const synthesisPrompt = scoreOnly.calls[1].context.messages[0].content;
+	const example = JSON.parse(synthesisPrompt.split("\n").find((line) => line.startsWith('{"schemaVersion":2,"candidates":[')));
+	assert.equal(example.schemaVersion, 2);
+	assert.deepEqual(example.candidates[0].observationRefs, [{ sourceId: "<row.sourceId>", evaluationId: "<row.evaluationId>", observationId: "<row.observation.id>" }]);
+	assert.deepEqual(example.candidates[0].evidenceRefs, ["<ref from row.observation.evidenceRefs>"]);
+	assert.ok(synthesisPrompt.includes('return {"schemaVersion":2,"candidates":[]}'), "the empty result uses the same v2 envelope");
 	assert.ok(scoreOnly.messages[0].content.includes("Scored report") && scoreOnly.messages[0].content.includes("poor"));
 	assert.ok(scoreOnly.messages[0].content.includes("Observed recurrence: 1 sessions / 1 verified families (isolated)"));
 	assert.equal(scoreOnly.opts.implementationPrompt, undefined, "inspection stops before plan drafting or implementation");
@@ -996,6 +1002,9 @@ try {
 	const invalidSynthesis = await scenario("invalid-synthesis-summary", { failed: true, legacySynthesis: true });
 	assert.match(invalidSynthesis.messages[0].details.summary, /Couldn’t generate findings\. Scores are still available\./);
 	assert.match(invalidSynthesis.messages[0].content, /Synthesis did not return a v2 provenance payload/);
+	const foreignSynthesis = await scenario("foreign-synthesis-observation", { failed: true, malformedSynthesis: true });
+	assert.match(foreignSynthesis.messages[0].content, /Candidate cites an unavailable or non-failing observation/);
+	assert.equal(reports.listRunReports(foreignSynthesis.cwd, { agentDirectory: foreignSynthesis.agentDirectory }).reports[0].candidates.length, 0);
 	const inspectedAndSkipped = await scenario("inspect-and-skip", { failed: true, action: "inspect-skip" });
 	assert.ok(inspectedAndSkipped.opts.inspected?.length, "cited excerpts can be inspected before deciding");
 	const inspectSkipReport = reports.listRunReports(inspectedAndSkipped.cwd, { agentDirectory: inspectedAndSkipped.agentDirectory }).reports[0];

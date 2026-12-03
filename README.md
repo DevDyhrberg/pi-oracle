@@ -4,19 +4,25 @@
 
 **Session retrospectives for [Pi](https://pi.dev).** Use `/retro` to see where coding-agent sessions got stuck, repeated work, or needed correction. For reviewing committed code instead, see [Black Casebook](https://github.com/DevDyhrberg/pi-black-casebook).
 
-## Install and load
+## Quick start
 
-```sh
-pi install git:github.com/DevDyhrberg/pi-oracle@stable
-```
+1. With Pi installed, install Oracle from the stable release branch:
 
-Run `pi update --extensions` to pick up published releases. If you already installed Oracle from `main`, remove that source with `pi remove git:github.com/DevDyhrberg/pi-oracle` before installing `@stable`. To follow `main` instead, omit `@stable`.
+   ```sh
+   pi install git:github.com/DevDyhrberg/pi-oracle@stable
+   ```
 
-For a local checkout, run `pi install .` from its root. Review the source before installing: extensions run inside Pi with the host's permissions. Start Pi in the project you want to review, or run `/reload` if it's already open. Use `pi list` to see configured packages.
+2. Start Pi in a project with an existing session, or run `/reload` if Pi is already open there.
+3. Run `/retro` and choose **Select a session**. Start with a session you're comfortable sending excerpts from to Pi's configured model provider. See [Data and privacy](#data-and-privacy).
+4. Read the summary and press `Ctrl+O` to expand the report. You can inspect the evidence or skip any suggested change. Reviewing a session doesn't edit your project.
 
-## Run a retrospective
+Pi extensions run with your permissions, so review the source before installing. To pick up future stable releases, run `pi update --extensions`.
 
-In an idle Pi terminal UI, run `/retro` to pick one session or review up to the latest 10 for this project. Choose **Latest 10 sessions without a saved review** to skip session snapshots that already have a saved score, regardless of which model scored them, and fill the batch from older unreviewed sessions. Sessions with new work or no saved score can still be selected. To bypass the picker, run `/retro /path/to/session.jsonl`. Both `/retro` and `/retro verify` require the terminal UI; RPC mode is rejected before any session data is sent.
+## Review more sessions
+
+Choose **Latest 10 sessions** to review several sessions from the current project, or **Latest 10 sessions without a saved review** to skip snapshots that already have a saved score and fill the batch with older unreviewed sessions. Sessions with new work or no saved score can still be selected.
+
+To bypass the picker, run `/retro /path/to/session.jsonl`. `/retro` and `/retro verify` both require Pi's terminal UI.
 
 ### Read the report
 
@@ -69,6 +75,8 @@ On GitHub, open **Actions → Release → Run workflow** and leave the branch se
 You can also push a `vX.Y.Z` tag yourself; it must match `package.json` at the tagged commit. The workflow never force-pushes `stable`, so a release from older or divergent history cannot move it backward or sideways. If the tag was pushed but publication or the `stable` update failed, retry from that tag without bumping the version again: `gh workflow run release.yml --ref vX.Y.Z`.
 
 ## Development and verification
+
+To load a local checkout in Pi, run `pi install .` from the repository root.
 
 ```sh
 npm ci

@@ -985,20 +985,20 @@ export default function (pi: ExtensionAPI) {
 				report.scoringErrors = errors;
 				report.reuseProvenance = reuseProvenance;
 				report.status = workflow.signal.aborted ? "cancelled" : !prepared.length ? "failed" : errors.length || report.warnings.length ? (report.evaluations.length ? "partial" : "failed") : "review_ready";
-				const failed = new Set(report.evaluations.flatMap((evaluation) => evaluation.dimensions.filter((dimension) => dimension.score !== null && dimension.score < 0.5).map((dimension) => `${evaluation.sourceId}/${dimension.id}`)));
 				const synthesisSources = report.evaluations.flatMap((evaluation) => {
 					const source = report.sources.find((item) => item.sourceId === evaluation.sourceId);
-					if (!source) return [];
-					return [{ sourceId: evaluation.sourceId, sessionId: source.sessionId, familyId: source.familyId, familyUncertain: source.warnings.some((warning) => warning.includes("family is unverifiable") || warning.includes("family unverifiable")), evaluationId: `${evaluation.sourceId}:${evaluation.sourceFingerprint}`, evidenceOrigins: evidenceOriginsFor(source.excerpts), observations: evaluation.observations.filter((observation) => observation.dimensionIds.some((id) => failed.has(`${evaluation.sourceId}/${id}`))) }];
-				}).filter((source) => source.observations.length);
+					if (!source || !evaluation.observations.length) return [];
+					return [{ sourceId: evaluation.sourceId, sessionId: source.sessionId, familyId: source.familyId, familyUncertain: source.warnings.some((warning) => warning.includes("family is unverifiable") || warning.includes("family unverifiable")), evaluationId: `${evaluation.sourceId}:${evaluation.sourceFingerprint}`, evidenceOrigins: evidenceOriginsFor(source.excerpts), observations: evaluation.observations }];
+				});
 				let candidates: RetroCandidate[] = [];
-				let findingsUnavailable = false;
+				const synthesis = { reviewed: 0, omitted: 0, unavailable: false };
 				if (synthesisSources.length && !workflow.signal.aborted) {
 					const bounded = selectCandidateSynthesisInput(synthesisSources);
-					if (bounded.omitted) report.warnings.push(`${bounded.omitted} failed observations omitted from candidate synthesis by deterministic order; serialized evidence input was limited to ${bounded.serializedChars} characters.`);
+					synthesis.omitted = bounded.omitted;
+					if (bounded.omitted) report.warnings.push(`${bounded.omitted} observations omitted from candidate synthesis by deterministic order; serialized evidence input was limited to ${bounded.serializedChars} characters.`);
 					if (!bounded.sources.length) {
-						findingsUnavailable = true;
-						report.warnings.push("All failed observations exceeded the complete serialized synthesis-input bound; no candidate request was sent.");
+						synthesis.unavailable = true;
+						report.warnings.push("All observations exceeded the complete serialized synthesis-input bound; no candidate request was sent.");
 					} else try {
 						await withCancelDialog(ctx, workflow, async () => {
 							const response = await runRetroModelCall(ctx, { systemPrompt: "Synthesize evidence-backed Retro findings. Return contract JSON only; no tools.", userPrompt: buildCandidateSynthesisPrompt(bounded.input), signal: workflow.signal });
@@ -1007,9 +1007,10 @@ export default function (pi: ExtensionAPI) {
 							if (!parsed || parsed.schemaVersion !== 2) throw new Error("Synthesis did not return a v2 provenance payload");
 							candidates = validateCandidateSynthesis(parsed, bounded.sources).candidates;
 							report.candidates = candidates;
+							synthesis.reviewed = bounded.input.observations.length;
 						}, "Retro candidate synthesis in progress");
 					} catch (error) {
-						findingsUnavailable = true;
+						synthesis.unavailable = true;
 						if (!workflow.signal.aborted) report.warnings.push(`Candidate synthesis unavailable: ${truncate(error instanceof Error ? error.message : String(error), 300)}`);
 					}
 				}
@@ -1021,9 +1022,9 @@ export default function (pi: ExtensionAPI) {
 				const scoreDisplay = formatScoreReport(report, prepared.map(({ bundle }) => bundle));
 				const displayCandidates = candidates.map((candidate) => ({ ...candidate, evidence: `${candidate.evidence}\nSource sessions: ${candidate.observationRefs?.map((ref) => { const source = report.sources.find((item) => item.sourceId === ref.sourceId); return source?.name ?? source?.sessionId ?? ref.sourceId; }).join(", ") ?? "unknown"}` }));
 				const display = candidates.length ? `${scoreDisplay}\n\n${formatFindingsList(displayCandidates)}\n\nImplementation is agent-assisted; this is not an exact preapproved diff. Recurrence is code-derived; limitations are shown per finding.` : scoreDisplay;
-				const summary = formatScoreSummary(report, candidates.map(({ title }) => title), reused, findingsUnavailable);
+				const summary = formatScoreSummary(report, candidates.map(({ title }) => title), reused, synthesis);
 				const newPruneReminder = startingPruneReminder ? "" : pruneReminderFor(ctx.cwd);
-				ctx.ui.notify(`Report saved. ${report.evaluations.length} scored, ${errors.length} failed, ${reused} reused; ${candidates.length} grouped findings.${newPruneReminder ? ` ${newPruneReminder}` : ""}`, "info");
+				ctx.ui.notify(`Report saved. ${report.evaluations.length} scored, ${errors.length} failed, ${reused} reused.${newPruneReminder ? ` ${newPruneReminder}` : ""}`, "info");
 				pi.sendMessage({ customType: RETRO_FINDINGS_TYPE, content: display, display: true, details: { summary } });
 				const actionSessionIsCurrent = () => !sessionClosing && !workflow.signal.aborted && ctx.sessionManager.getSessionId() === runSessionId;
 				const saveDecision = async (candidateId: string, decision: "accepted" | "skipped" | "cancelled") => { report.decisions.push({ candidateId, decision }); report.updatedAt = new Date().toISOString(); await saveRunReport(report, { cwd: ctx.cwd }); return actionSessionIsCurrent(); };

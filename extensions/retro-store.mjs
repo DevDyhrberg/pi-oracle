@@ -269,7 +269,7 @@ export function validateRunReport(raw, cwd, agentDirectory = getAgentDirectory()
 	const eligibleSources = /** @type {any[]} */ (report.evaluations.flatMap((/** @type {any} */ evaluation) => {
 		const source = sources.get(evaluation.sourceId)?.source;
 		if (!source) return [];
-		return [{ sourceId: source.sourceId, sessionId: source.sessionId, familyId: source.familyId, familyUncertain: source.warnings.some((/** @type {string} */ warning) => warning.includes("family is unverifiable") || warning.includes("family unverifiable")), evaluationId: `${source.sourceId}:${source.fingerprint}`, evidenceOrigins: evidenceOriginsFor(source.excerpts), observations: evaluation.observations.filter((/** @type {any} */ observation) => observation.dimensionIds.some((/** @type {string} */ id) => evaluation.dimensions.find((/** @type {any} */ dimension) => dimension.id === id)?.score !== null && evaluation.dimensions.find((/** @type {any} */ dimension) => dimension.id === id)?.score < 0.5)) }];
+		return [{ sourceId: source.sourceId, sessionId: source.sessionId, familyId: source.familyId, familyUncertain: source.warnings.some((/** @type {string} */ warning) => warning.includes("family is unverifiable") || warning.includes("family unverifiable")), evaluationId: `${source.sourceId}:${source.fingerprint}`, evidenceOrigins: evidenceOriginsFor(source.excerpts), observations: evaluation.observations }];
 	}));
 	const candidates = new Map();
 	for (const stored of /** @type {any[]} */ (report.candidates)) {

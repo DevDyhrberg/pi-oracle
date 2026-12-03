@@ -184,7 +184,7 @@ export function selectCandidateSynthesisInput(sources, limit = CANDIDATE_LIMITS.
 
 /** @param {{observations: unknown[]}} input */
 export function buildCandidateSynthesisPrompt(input) {
-	return `Group only the supplied validated failed-dimension observations into up to ${CANDIDATE_LIMITS.candidates} preventive findings. Distinguish stale instructions, missed triggers, missing configuration/checks and legitimate exploration. Propose the smallest preventive remedy supported by the evidence.
+	return `Review the supplied cited observations for up to ${CANDIDATE_LIMITS.candidates} preventive findings, regardless of how well the session scored. Look for avoidable retries, rework, or repeated friction across sessions. Propose only a concrete change that would prevent or meaningfully reduce the observed friction. A small isolated issue can qualify if the remedy is clear and proportionate; do not propose changes for justified exploration, necessary safety checks, or friction without a supported remedy.
 
 Return exactly one JSON object with no prose or extra keys. This is an example of the required shape; replace example values with supported values from the input:
 {"schemaVersion":2,"candidates":[{"id":"add-config-check","title":"Check configuration before running","severity":3,"category":"checks","implementation":"check","evidence":"The command failed because required configuration was absent.","why":"The failure can recur when the command runs without that configuration.","change":"Check for the required configuration before running.","observationRefs":[{"sourceId":"<row.sourceId>","evaluationId":"<row.evaluationId>","observationId":"<row.observation.id>"}],"evidenceRefs":["<ref from row.observation.evidenceRefs>"],"rootCause":"missing_check","hypothesis":null,"targetBehavior":"Report missing configuration before running the command."}]}
@@ -222,7 +222,7 @@ export function validateCandidateSynthesis(raw, sources) {
 		const resolved = input.observationRefs.map((ref) => {
 			if (!ref || typeof ref !== "object" || Object.keys(ref).length !== 3 || Object.keys(ref).some((key) => !["sourceId", "evaluationId", "observationId"].includes(key)) || Object.values(ref).some((value) => typeof value !== "string" || !value)) throw new Error("Invalid observation provenance");
 			const found = eligible.get(`${ref.sourceId}/${ref.evaluationId}/${ref.observationId}`);
-			if (!found) throw new Error("Candidate cites an unavailable or non-failing observation");
+			if (!found) throw new Error("Candidate cites an unavailable observation");
 			return found;
 		});
 		if (new Set(input.observationRefs.map((ref) => `${ref.sourceId}/${ref.evaluationId}/${ref.observationId}`)).size !== resolved.length) throw new Error("Duplicate observation provenance");

@@ -22,7 +22,9 @@ In an idle Pi terminal UI, run `/retro` to pick one session or review up to the 
 
 Each session is scored on **efficiency**, **instruction compliance**, and **human effort**. The labels are `good` (1), `acceptable` (0.8), `poor` (0.4), and `severe` (0.2). `insufficient_evidence` and `not_applicable` are unscored. There is no overall grade, and missing historical instructions are not treated as violations.
 
-Oracle checks the model's response and citations before using them. Supported observations from dimensions below 0.5 can be grouped into findings. Read the cited evidence: a score describes the session, not developer productivity or why the problem happened. An unreadable source or failed score is reported as an error, not given a grade.
+Oracle checks the model's response and citations before using them. Cited observations can support a preventive change even when the session scores well. Oracle looks for a concrete way to reduce avoidable friction, not for something to change in every session. Read the cited evidence: a score describes the session, not developer productivity or why the problem happened. An unreadable source or failed score is reported as an error, not given a grade.
+
+An empty result does not mean the session couldn't be improved. The summary distinguishes no cited observations, no supported change found, and finding generation failure. Expand the report to see cited observations and evidence limitations.
 
 A cached evaluation is reusable only when the source fingerprint, rubric, prompt version, evidence selection version, and judge identity match. If scoring is cancelled, the saved report may be incomplete. If the report can't be saved, Oracle won't offer implementation actions.
 

@@ -224,7 +224,10 @@ async function scenario(name, opts = {}) {
 				if (dialogChoice) return dialogChoice;
 				return new Promise((resolve) => {
 					if (title === "Retro scoring in progress" && opts.midCancel) setTimeout(() => resolve("Cancel scoring"), 0);
-					if (title === "Retro candidate synthesis in progress" && opts.cancelSynthesis) setTimeout(() => resolve("Cancel scoring"), 0);
+					if (title === "Retro candidate synthesis in progress" && opts.cancelSynthesis) {
+						assert.deepEqual(choices, ["Cancel candidate synthesis"]);
+						setTimeout(() => resolve(choices[0]), 0);
+					}
 						if (title === "Inspect existing guidance target") return resolve(opts.selectPackagedSkill ? choices.find((choice) => choice.includes("repo/package:fixture-package")) : opts.selectExistingSkill ? choices[0] : choices.at(-1));
 						if (title.startsWith("Review target:")) {
 							opts.targetReview = { title, choices };
@@ -247,7 +250,11 @@ async function scenario(name, opts = {}) {
 							}
 							return resolve(opts.approveProposal ? "Apply exact proposal" : "Decline — do not apply");
 						}
-						if (title === "Retro proposal drafting in progress" && opts.cancelDraft) setTimeout(() => resolve("Cancel scoring"), 0);
+						if (title === "Retro proposal drafting in progress") {
+							assert.deepEqual(choices, ["Cancel proposal drafting"]);
+							assert.equal(uiOptions.timeout, undefined, "no unrelated countdown during drafting");
+							if (opts.cancelDraft) setTimeout(() => resolve(choices[0]), 0);
+						}
 					if (title.startsWith("Choose action:")) opts.actionTitle = title;
 					if (title.startsWith("Choose action:") && (opts.action === "inspect-skip" || opts.action === "inspect-cancel")) return resolve(actionSelections++ === 0 ? "Inspect cited evidence" : "Skip");
 					if (title.startsWith("Choose action:") && opts.action === "cancel-action") return resolve(undefined);

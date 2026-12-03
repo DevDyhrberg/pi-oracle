@@ -28,6 +28,7 @@ import { addCreateTarget, applyApprovedProposal, buildProposalPrompt, exactPropo
 
 const LATEST_COUNT = 10;
 const MODE_LATEST = "Latest 10 sessions (this repo)";
+const MODE_LATEST_UNREVIEWED = "Latest 10 sessions without a saved review (this repo)";
 const MODE_PICK = "Select a session";
 const RETRO_REVIEW_MARKER = "The user invoked `/retro`.";
 const RETRO_PROMPT_TYPE = "retro-prompt";
@@ -830,12 +831,13 @@ export default function (pi: ExtensionAPI) {
 			const argPath = args.trim();
 			let sessionPaths: string[] | undefined;
 			let listedSessions: SessionInfo[] | undefined;
+			let reviewedSnapshots: Set<string> | undefined;
 
 			if (argPath) {
 				if (!await ctx.ui.confirm("Review this session?", retroPrivacyNotice(ctx.model))) return;
 				sessionPaths = [argPath];
 			} else {
-				const mode = await ctx.ui.select(`What should /retro review?\n\n${retroPrivacyNotice(ctx.model)}`, [MODE_LATEST, MODE_PICK]);
+				const mode = await ctx.ui.select(`What should /retro review?\n\n${retroPrivacyNotice(ctx.model)}`, [MODE_LATEST, MODE_LATEST_UNREVIEWED, MODE_PICK]);
 				if (mode === undefined) {
 					return;
 				}
@@ -850,7 +852,12 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 
-				if (mode === MODE_LATEST) {
+				if (mode === MODE_LATEST_UNREVIEWED) {
+					const stored = listRunReports(ctx.cwd);
+					reviewedSnapshots = new Set(stored.reports.flatMap(({ evaluations }) => evaluations.map(({ sourceFingerprint }) => sourceFingerprint)));
+					if (stored.warnings.length) ctx.ui.notify("Some saved reviews could not be read. Their sessions may be reviewed again.", "warning");
+					sessionPaths = listed.map((session) => session.path);
+				} else if (mode === MODE_LATEST) {
 					sessionPaths = listed.slice(0, LATEST_COUNT).map((s) => s.path);
 				} else {
 					const { labels, pathByLabel } = sessionOptions(listed);
@@ -867,8 +874,8 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
-			const label = sessionNotify(sessionPaths);
-			ctx.ui.notify(label, "info");
+			if (!reviewedSnapshots) ctx.ui.notify(sessionNotify(sessionPaths), "info");
+			else ctx.ui.setStatus("retro", "Checking for saved reviews…");
 			const workflow = new AbortController();
 			let sessionClosing = false;
 			const shutdown = pi.on("session_shutdown", () => { sessionClosing = true; workflow.abort("session-shutdown"); });
@@ -901,7 +908,9 @@ export default function (pi: ExtensionAPI) {
 				report.sources.push({ sourceId, sessionId: `invalid-${digest.slice(0, 24)}`, familyId: `invalid-${digest.slice(0, 24)}`, path: absolute, cwd: ctx.cwd, leafId: null, cutoff: { entryId: null, line: null, byteLength: null, capturedAt: new Date().toISOString() }, fingerprint: digest, warnings: [message], selectionVersion: "invalid-source", availableRefs: [], excerpts: [] });
 				errors.push({ sourceId, code: "invalid-source", message });
 			};
+				let skippedReviewed = 0;
 				for (const selectedPath of sessionPaths ?? []) {
+					if (workflow.signal.aborted || (reviewedSnapshots && prepared.length + errors.length >= LATEST_COUNT)) break;
 					const selectedAbsolute = resolve(ctx.cwd, selectedPath);
 					if (seenPaths.has(selectedAbsolute)) continue;
 					try {
@@ -915,6 +924,7 @@ export default function (pi: ExtensionAPI) {
 							: await extractJsonl(path);
 						if (seen.has(result.snapshot.fingerprint)) continue;
 						seen.add(result.snapshot.fingerprint);
+						if (reviewedSnapshots?.has(result.snapshot.fingerprint)) { skippedReviewed++; continue; }
 						const hasUsableEvidence = result.events.some((event: { kind: string; text?: string; toolName?: string }) =>
 							((event.kind === "user" || event.kind === "assistant" || event.kind === "tool-result") && typeof event.text === "string" && event.text.trim().length > 0) ||
 							((event.kind === "tool-call" || event.kind === "nested-call") && typeof event.toolName === "string" && event.toolName.length > 0));
@@ -927,6 +937,14 @@ export default function (pi: ExtensionAPI) {
 						seenPaths.add(selectedAbsolute);
 						recordInputFailure(selectedPath, error);
 					}
+				}
+				if (reviewedSnapshots) {
+					if (workflow.signal.aborted) return;
+					if (!prepared.length && !errors.length) {
+						ctx.ui.notify("No sessions without a saved review were found. Use Latest 10 sessions to include previously reviewed sessions.", "info");
+						return;
+					}
+					ctx.ui.notify(`Selected ${prepared.length} sessions without a saved score; skipped ${skippedReviewed} already scored.`, "info");
 				}
 				if (!sessionPaths?.length) {
 					const result = extractCurrentBranch(capturedBranch, { leafId: currentLeaf, sessionId: runSessionId, path: currentPath ?? null, cwd: ctx.sessionManager.getCwd() });

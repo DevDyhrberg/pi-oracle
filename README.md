@@ -16,7 +16,7 @@ For a local checkout, run `pi install .` from its root. Review the source before
 
 ## Run a retrospective
 
-In an idle Pi terminal UI, run `/retro` to pick one session or review up to the latest 10 for this project. To bypass the picker, run `/retro /path/to/session.jsonl`. Both `/retro` and `/retro verify` require the terminal UI; RPC mode is rejected before any session data is sent.
+In an idle Pi terminal UI, run `/retro` to pick one session or review up to the latest 10 for this project. Choose **Latest 10 sessions without a saved review** to skip session snapshots that already have a saved score, regardless of which model scored them, and fill the batch from older unreviewed sessions. Sessions with new work or no saved score can still be selected. To bypass the picker, run `/retro /path/to/session.jsonl`. Both `/retro` and `/retro verify` require the terminal UI; RPC mode is rejected before any session data is sent.
 
 ### Read the report
 

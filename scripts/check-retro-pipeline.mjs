@@ -75,6 +75,11 @@ async function scenario(name, opts = {}) {
 	const listed = [primary, ...(opts.deduplicate ? [alias] : []), ...(opts.partial || opts.pick || opts.mixedFailures || opts.threeSessions ? [secondPath] : []), ...(opts.threeSessions ? [join(cwd, "third.jsonl")] : []), ...(opts.verify ? [verifyPath] : []), ...(opts.mixedFailures ? [join(cwd, "missing.jsonl"), join(cwd, "invalid.jsonl")] : [])];
 	if (opts.partial || opts.pick || opts.mixedFailures || opts.threeSessions) fixture(secondPath, "second", false);
 	if (opts.threeSessions) fixture(join(cwd, "third.jsonl"), "third", false);
+	if (opts.savedReviewFilter) for (let i = 1; i <= 11; i++) {
+		const path = join(cwd, `older-${i}.jsonl`);
+		fixture(path, `older-${i}`, false);
+		listed.push(path);
+	}
 	if (opts.mixedFailures) writeFileSync(join(cwd, "invalid.jsonl"), "{not valid json}\n{also invalid}\n");
 	let listCalls = 0;
 	SessionManager.list = async () => { listCalls++; if (opts.metadataFailure) throw new Error("metadata unavailable"); return listed.map((path, i) => ({ path, id: `session-${i}`, cwd, name: opts.metadataNameMissing ? undefined : `Fixture ${i}`.repeat(100), firstMessage: `fixture ${i}`.repeat(100), messageCount: 5, modified: opts.verify && path === verifyPath ? new Date(Date.now() + 60_000) : new Date(2025, 0, 1) })); };
@@ -198,7 +203,7 @@ async function scenario(name, opts = {}) {
 			},
 		},
 		sessionManager: {
-			getBranch: () => liveBranch, getLeafId: () => "live-leaf", getSessionFile: () => opts.missingCurrentFile ? join(cwd, "allocated-not-yet-created.jsonl") : opts.invalidOnly || opts.nullContent || opts.legacy || opts.partialDamage || (opts.expansion && !opts.liveExpansion) ? undefined : primary,
+			getBranch: () => liveBranch, getLeafId: () => "live-leaf", getSessionFile: () => opts.missingCurrentFile ? join(cwd, "allocated-not-yet-created.jsonl") : opts.invalidOnly || opts.nullContent || opts.legacy || opts.partialDamage || opts.savedReviewFilter || (opts.expansion && !opts.liveExpansion) ? undefined : primary,
 			getSessionId: () => opts.changeDuringDraft && opts.proposalPrompt || (opts.changeAfterDecisionSave && opts.actionSelected && ++actionGuardChecks >= 3) ? "changed-session" : "session-fixture", getCwd: () => cwd, getSessionName: () => "Live session",
 		},
 		ui: {
@@ -216,7 +221,7 @@ async function scenario(name, opts = {}) {
 					opts.reviewPickerTitle = title;
 					if (opts.cancelPrivacy) return Promise.resolve(undefined);
 					opts.pruneReminderAtPicker = notices.find(({ text }) => text.includes("/retro prune"))?.text;
-					return Promise.resolve(opts.pick ? choices[1] : choices[0]);
+					return Promise.resolve(opts.pick ? choices.at(-1) : opts.savedReviewFilter ? choices.find((choice) => choice.includes("without a saved review")) : choices[0]);
 				}
 				if (title === "Select a session (/resume list for this repo)") { selectorCalls++; return Promise.resolve(opts.pick ? choices.at(-1) : choices[0]); }
 				if (title === "Select later sessions (current project only)") return Promise.resolve(choices[0]);
@@ -425,6 +430,25 @@ async function scenario(name, opts = {}) {
 			}
 		}
 		await commandPromise;
+		if (opts.savedReviewFilter) {
+			assert.equal(calls.length, 1, "seed the newest session with a saved score");
+			await command.handler("", ctx);
+			assert.equal(calls.length, 11, "skip the newest session and backfill ten unreviewed sessions");
+			assert.ok(calls[10].context.messages[0].content.includes("older-10 evidence"));
+			await command.handler("", ctx);
+			assert.equal(calls.length, 12, "score the last remaining unreviewed session");
+			await command.handler("", ctx);
+			assert.equal(calls.length, 12, "all-reviewed batch sends no model requests");
+			assert.ok(notices.some(({ text }) => text.includes("No sessions without a saved review")));
+			assert.equal(reports.listRunReports(cwd, { agentDirectory: scenarioAgentDir }).reports.length, 3, "all-reviewed batch saves no empty report");
+			const original = readFileSync(primary, "utf8");
+			try {
+				writeFileSync(primary, original.replace(`${name} evidence`, "new evidence since review"));
+				await command.handler("", ctx);
+				assert.equal(calls.length, 13, "a changed session snapshot is eligible again");
+				assert.ok(calls[12].context.messages[0].content.includes("new evidence since review"));
+			} finally { writeFileSync(primary, original); }
+		}
 		if (opts.retryAfterFailure) {
 			authAvailable = true;
 			await command.handler(opts.partial || opts.deduplicate || opts.threeSessions ? "" : selected, ctx);
@@ -538,6 +562,7 @@ try {
 		assert.ok(bad.messages[0].content.includes("session errors"));
 	}
 	// Partial batches remain explicit; failures are not rubric failures.
+	await scenario("latest-without-saved-review", { savedReviewFilter: true });
 	const partial = await scenario("partial-batch", { partial: true, failSecond: true });
 	assert.ok(partial.messages[0].content.includes("1 scored"));
 	assert.ok(partial.messages[0].content.includes("1 session errors"));

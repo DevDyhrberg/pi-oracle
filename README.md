@@ -48,7 +48,7 @@ CI, deployment, hooks, and remote changes are proposals only. Implementation can
 
 The full colored diff appears above the approval prompt in Pi's transcript. Scroll back to review it; after deciding, use Pi's expand-output shortcut (usually `Ctrl+O`) to reopen it while it is still in memory. The session entry holds only a reference, not the diff. The draft stays in the private report and the preview is not sent to the model.
 
-Declining leaves the target unchanged. Oracle rechecks the target before publishing, but the preview is not a lock against other processes. Back up guidance before approving; if you need to undo an edit, restore it manually. `pi remove <source>` removes the package declaration, not any edits. If an apply fails or is interrupted, check the target and report before retrying: a file may have changed even if Oracle couldn't save the result.
+Declining leaves the target unchanged. Oracle rechecks the target before applying the edit, but the preview is not a lock against other processes. Back up guidance before approving; if you need to undo an edit, restore it manually. `pi remove <source>` removes the package declaration, not any edits. If an apply fails or is interrupted, check the target and report before retrying: a file may have changed even if Oracle couldn't save the result.
 
 ## Follow up on a change
 
@@ -67,22 +67,3 @@ Reports are saved as `retro/<project-key>/runs/<run-id>/report.json` and change 
 If the project already has **20 or more stored reports**, `/retro` shows the count and suggests `/retro prune` before scoring starts. If the run reaches the threshold, the reminder appears when the report is saved instead. Nothing is deleted automatically.
 
 Run `/retro prune` in an idle Pi terminal to preview how many reports and bytes would be removed. Oracle keeps the newest **10** runs, reports created or updated in the last **30 days**, implementation and follow-up history, recovery data, and reports referenced by another run. If it can't read a report or intervention record safely, it won't prune. After confirmation, eligible reports and their stored scores and evidence are permanently deleted. Pi sessions, project files, and other projects' reports are unaffected. To review a file literally named `prune`, use `/retro ./prune`.
-
-## Cutting a release
-
-On GitHub, open **Actions → Release → Run workflow** and leave the branch set to `main`. Choose `patch`, `minor`, or `major` to bump the version, or `current` if the version was already bumped but not released. The workflow runs CI checks before pushing the version bump (if any) and tag, publishes a GitHub Release with generated notes, and then advances `stable` to the released commit. It does not publish to npm.
-
-You can also push a `vX.Y.Z` tag yourself; it must match `package.json` at the tagged commit. The workflow never force-pushes `stable`, so a release from older or divergent history cannot move it backward or sideways. If the tag was pushed but publication or the `stable` update failed, retry from that tag without bumping the version again: `gh workflow run release.yml --ref vX.Y.Z`.
-
-## Development and verification
-
-To load a local checkout in Pi, run `pi install .` from the repository root.
-
-```sh
-npm ci
-npm run typecheck
-npm run check
-node scripts/check-retro-pipeline.mjs
-```
-
-Automated checks use synthetic sessions and mocked models. They cover the workflow and direct extension loading through Pi's `loadExtensions`, not full installed-Pi startup. A separate manual walkthrough in a disposable Pi 1.7.0 profile checked package discovery, startup and `/reload`, preview and apply, and follow-up with unknown exposure. Neither check establishes live-model accuracy or historical exposure.
